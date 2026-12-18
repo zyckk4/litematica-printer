@@ -2,10 +2,20 @@ package me.aleksilassila.litematica.printer.v1_21_4;
 
 import me.aleksilassila.litematica.printer.v1_21_4.config.PrinterConfig;
 import net.minecraft.block.Blocks;
+import net.minecraft.block.entity.ShulkerBoxBlockEntity;
+import net.minecraft.component.DataComponentTypes;
+import net.minecraft.component.type.ContainerComponent;
+import net.minecraft.component.type.ContainerLootComponent;
+import net.minecraft.component.type.NbtComponent;
 import net.minecraft.item.ItemStack;
 import net.minecraft.item.Items;
+import net.minecraft.loot.LootTables;
+import net.minecraft.nbt.NbtCompound;
+import net.minecraft.nbt.NbtList;
 import net.minecraft.network.packet.c2s.play.ClickSlotC2SPacket;
 import net.minecraft.network.packet.c2s.play.PlayerInteractBlockC2SPacket;
+import net.minecraft.text.Text;
+import net.minecraft.util.DyeColor;
 import net.minecraft.util.math.BlockPos;
 import net.minecraft.util.math.Vec3d;
 
@@ -19,6 +29,8 @@ final class InventorySchedulingChecks {
         checkDisjointRefillWithPlacementWindowFull();
         checkWorldAndStockPublications();
         checkMixedReadyBatch();
+        checkEmptyShulkerMaterial();
+        checkLegacyShulkerMaterial();
         System.out.println("Inventory scheduling regressions passed.");
     }
 
@@ -61,6 +73,22 @@ final class InventorySchedulingChecks {
             f.printer.onGameTick();
             f.printer.flushNativePlacements();
             var clicks = clicks(f);
+            // The native planner may spend its 3 ms slice on the first material. Publish
+            // that actual swap before the following tick can stage the other material.
+            if (clicks.size() == 1) {
+                var click = clicks.getFirst();
+                var inventory = f.player.getInventory();
+                var displaced = inventory.getStack(click.getButton());
+                inventory.setStack(click.getButton(), inventory.getStack(click.getSlot()));
+                inventory.setStack(click.getSlot(), displaced);
+                var menu = f.player.playerScreenHandler;
+                Printer.inventoryManager.onAuthoritativeInventory(menu.syncId, menu.getRevision() + 1, menu.slots.size());
+                Printer.inventoryManager.onInventoryReadbackBarrier(f.network);
+                f.player.age++;
+                f.printer.onGameTick();
+                f.printer.flushNativePlacements();
+                clicks = clicks(f);
+            }
             if (clicks.size() != 2 || clicks.stream().map(ClickSlotC2SPacket::getButton).distinct().count() != 2
                     || clicks.stream().noneMatch(click -> click.getSlot() == 11)
                     || clicks.stream().noneMatch(click -> click.getSlot() == 12) || !f.network.blockPackets.isEmpty()) {
@@ -117,6 +145,176 @@ final class InventorySchedulingChecks {
         }
     }
 
+    private static void checkEmptyShulkerMaterial() throws Exception {
+        try (var f = new StateInteractionTestFixture()) {
+            f.enableInventoryPacketApplication();
+            f.setVelocity(Vec3d.ZERO);
+            var pos = StateInteractionTestFixture.TARGET;
+            var desired = Blocks.BLUE_SHULKER_BOX.getDefaultState();
+            f.target(Blocks.AIR.getDefaultState(), desired);
+            f.world.blocks.put(pos.down(), Blocks.STONE.getDefaultState());
+            var projectedBox = new ShulkerBoxBlockEntity(DyeColor.BLUE, pos, desired);
+            projectedBox.setStack(0, new ItemStack(Items.DIAMOND));
+            f.schematic.blockEntities.put(pos, projectedBox);
+
+            var inventory = f.player.getInventory();
+            var full = new ItemStack(Items.BLUE_SHULKER_BOX);
+            full.set(DataComponentTypes.CONTAINER, ContainerComponent.fromStacks(List.of(new ItemStack(Items.DIRT))));
+            inventory.setStack(2, full);
+            inventory.setStack(3, new ItemStack(Items.RED_SHULKER_BOX));
+            var loot = new ItemStack(Items.BLUE_SHULKER_BOX);
+            loot.set(DataComponentTypes.CONTAINER_LOOT, new ContainerLootComponent(LootTables.SIMPLE_DUNGEON_CHEST, 0));
+            inventory.setStack(4, loot);
+            var legacyFull = new ItemStack(Items.BLUE_SHULKER_BOX);
+            var legacyData = new NbtCompound();
+            var legacyItems = new NbtList();
+            var legacyItem = new NbtCompound();
+            legacyItem.putString("id", "minecraft:dirt");
+            legacyItem.putInt("count", 1);
+            legacyItems.add(legacyItem);
+            legacyData.put("Items", legacyItems);
+            legacyFull.set(DataComponentTypes.BLOCK_ENTITY_DATA, shulkerData(legacyData));
+            inventory.setStack(5, legacyFull);
+
+            // In 1.21.4 NBT getters return an empty value for the wrong tag type.
+            // None of these payloads proves that a shulker is empty.
+            var malformed = new NbtCompound();
+            malformed.putString("Items", "unknown");
+            var unreadable = new ItemStack(Items.BLUE_SHULKER_BOX);
+            unreadable.set(DataComponentTypes.BLOCK_ENTITY_DATA, shulkerData(malformed));
+            inventory.setStack(6, unreadable);
+            var mismatched = new NbtCompound();
+            mismatched.putString("id", "minecraft:chest");
+            var wrongType = new ItemStack(Items.BLUE_SHULKER_BOX);
+            wrongType.set(DataComponentTypes.BLOCK_ENTITY_DATA, NbtComponent.of(mismatched));
+            inventory.setStack(7, wrongType);
+            var unknown = new NbtCompound();
+            unknown.putString("BlockEntityTag", "unknown");
+            var malformedLegacy = new ItemStack(Items.BLUE_SHULKER_BOX);
+            malformedLegacy.set(DataComponentTypes.CUSTOM_DATA, NbtComponent.of(unknown));
+            inventory.setStack(8, malformedLegacy);
+            if (!Printer.inventoryManager.resolveShulkerPlacementMaterial(desired).isEmpty()) {
+                throw new AssertionError("An unverified box was selected as empty");
+            }
+
+            var translated = new ItemStack(Items.BLUE_SHULKER_BOX);
+            var translatedMetadata = new NbtCompound();
+            translatedMetadata.putBoolean("VV|custom_data", true);
+            translated.set(DataComponentTypes.CUSTOM_DATA, NbtComponent.of(translatedMetadata));
+            translated.set(DataComponentTypes.CUSTOM_NAME, Text.literal("Empty blue box"));
+            translated.set(DataComponentTypes.BLOCK_ENTITY_DATA, shulkerData(new NbtCompound()));
+            inventory.setStack(12, translated);
+
+            f.printer.onGameTick();
+            f.printer.flushNativePlacements();
+            var swap = clicks(f);
+            if (swap.size() != 1 || swap.getFirst().getSlot() != 12 || !f.network.blockPackets.isEmpty()) {
+                throw new AssertionError("Expected one refill from the empty same-color box and no early placement");
+            }
+            int slot = publishSwap(f, swap.getFirst());
+            f.player.age++;
+            f.printer.onGameTick();
+            f.printer.flushNativePlacements();
+            if (f.network.blockPackets.size() != 1 || Printer.pendingSlotCount(slot, translated) != 1) {
+                throw new AssertionError("The confirmed metadata-bearing box was not placed and reserved as the actual stack");
+            }
+
+            var legacyEmpty = new ItemStack(Items.BLUE_SHULKER_BOX);
+            var emptyData = new NbtCompound();
+            emptyData.put("Items", new NbtList());
+            legacyEmpty.set(DataComponentTypes.BLOCK_ENTITY_DATA, shulkerData(emptyData));
+            inventory.setStack(10, legacyEmpty);
+            if (!ItemStack.areItemsAndComponentsEqual(legacyEmpty, Printer.inventoryManager.resolveShulkerPlacementMaterial(desired))) {
+                throw new AssertionError("An empty legacy inventory was rejected or a pending box was made available again");
+            }
+        }
+    }
+
+    private static void checkLegacyShulkerMaterial() throws Exception {
+        try (var f = new StateInteractionTestFixture()) {
+            f.enableInventoryPacketApplication();
+            f.setVelocity(Vec3d.ZERO);
+            f.configure(PrinterConfig.PRINTER_NATIVE_MOVING, false);
+            f.configure(PrinterConfig.PRINTER_NATIVE_OMNI, false);
+            f.configure(PrinterConfig.PRINTER_AIRPLACE, false);
+            var pos = StateInteractionTestFixture.TARGET;
+            var target = Blocks.SHULKER_BOX.getDefaultState();
+            f.target(Blocks.AIR.getDefaultState(), target);
+            f.world.blocks.put(pos.down(), Blocks.STONE.getDefaultState());
+
+            var full = new ItemStack(Items.SHULKER_BOX);
+            var legacyItems = new NbtList();
+            var oldItem = new NbtCompound();
+            oldItem.putString("id", "minecraft:stone");
+            oldItem.putInt("count", 1);
+            legacyItems.add(oldItem);
+            var oldInventory = new NbtCompound();
+            oldInventory.put("Items", legacyItems);
+            var customData = new NbtCompound();
+            customData.put("BlockEntityTag", oldInventory);
+            full.set(DataComponentTypes.CUSTOM_DATA, NbtComponent.of(customData));
+            var inventory = f.player.getInventory();
+            inventory.setStack(2, full);
+            f.printer.onGameTick();
+            f.printer.actionHandler.processCurrentTickActions();
+            f.printer.actionHandler.processPreviousTickActions();
+            if (!clicks(f).isEmpty() || f.interaction.blockUses != 0) {
+                throw new AssertionError("Legacy placement accepted an explicitly filled shulker payload");
+            }
+
+            var empty = new ItemStack(Items.SHULKER_BOX);
+            var harmlessData = new NbtCompound();
+            harmlessData.putString("builderLabel", "keep this data");
+            empty.set(DataComponentTypes.BLOCK_ENTITY_DATA, shulkerData(harmlessData));
+            inventory.setStack(11, empty);
+            f.printer.onGameTick();
+            f.printer.actionHandler.processCurrentTickActions();
+            f.printer.actionHandler.processPreviousTickActions();
+            var swap = clicks(f);
+            if (swap.size() != 1 || swap.getFirst().getSlot() != 11 || f.interaction.blockUses != 0) {
+                throw new AssertionError("Legacy placement failed to refill from the empty metadata-bearing box");
+            }
+            int slot = publishSwap(f, swap.getFirst());
+            f.player.age++;
+            f.printer.onGameTick();
+            f.printer.actionHandler.processCurrentTickActions();
+            f.printer.actionHandler.processPreviousTickActions();
+            if (f.interaction.blockUses != 1 || inventory.selectedSlot != slot
+                    || !ItemStack.areItemsAndComponentsEqual(inventory.getStack(slot), empty)) {
+                throw new AssertionError("Legacy placement used a different box after the refill");
+            }
+
+            f.network.packets.clear();
+            f.player.getAbilities().creativeMode = true;
+            inventory.setStack(slot, ItemStack.EMPTY);
+            inventory.setStack(11, empty);
+            var resolved = Printer.inventoryManager.resolveShulkerPlacementMaterial(target);
+            if (!ItemStack.areItemsAndComponentsEqual(empty, resolved) || Printer.inventoryManager.select(resolved)
+                    || clicks(f).size() != 1 || clicks(f).getFirst().getSlot() != 11) {
+                throw new AssertionError("Creative placement did not prefer and physically refill the available empty box");
+            }
+            int creativeSlot = publishSwap(f, clicks(f).getFirst());
+            inventory.setStack(creativeSlot, ItemStack.EMPTY);
+            inventory.setStack(11, new ItemStack(Items.BLUE_SHULKER_BOX));
+            f.network.packets.clear();
+            if (!Printer.inventoryManager.resolveShulkerPlacementMaterial(target).isEmpty()
+                    || Printer.inventoryManager.select(resolved) || !f.network.packets.isEmpty()) {
+                throw new AssertionError("Creative placement synthesized an absent eligible box");
+            }
+        }
+    }
+
+    private static int publishSwap(StateInteractionTestFixture f, ClickSlotC2SPacket swap) {
+        var inventory = f.player.getInventory();
+        var oldHotbar = inventory.getStack(swap.getButton());
+        inventory.setStack(swap.getButton(), inventory.getStack(swap.getSlot()));
+        inventory.setStack(swap.getSlot(), oldHotbar);
+        var menu = f.player.playerScreenHandler;
+        Printer.inventoryManager.onAuthoritativeInventory(menu.syncId, menu.getRevision() + 1, menu.slots.size());
+        Printer.inventoryManager.onInventoryReadbackBarrier(f.network);
+        return swap.getButton();
+    }
+
     private static List<ClickSlotC2SPacket> clicks(StateInteractionTestFixture f) {
         return f.network.packets.stream().filter(ClickSlotC2SPacket.class::isInstance)
                 .map(ClickSlotC2SPacket.class::cast).toList();
@@ -125,5 +323,10 @@ final class InventorySchedulingChecks {
     private static void slots(String allowed) {
         PrinterConfig.PRINTER_HOTBAR_SLOTS.setValueFromString(allowed);
         InventoryManager.setHotbarSlots(PrinterConfig.PRINTER_HOTBAR_SLOTS);
+    }
+
+    private static NbtComponent shulkerData(NbtCompound nbt) {
+        nbt.putString("id", "minecraft:shulker_box");
+        return NbtComponent.of(nbt);
     }
 }

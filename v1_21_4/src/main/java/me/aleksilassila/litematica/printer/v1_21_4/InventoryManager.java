@@ -8,18 +8,29 @@ import fi.dy.masa.malilib.config.options.ConfigString;
 import it.unimi.dsi.fastutil.ints.Int2ObjectMaps;
 import me.aleksilassila.litematica.printer.v1_21_4.config.PrinterConfig;
 import net.minecraft.block.BlockState;
+import net.minecraft.block.ShulkerBoxBlock;
 import net.minecraft.client.MinecraftClient;
 import net.minecraft.client.gui.screen.ingame.HandledScreen;
 import net.minecraft.client.network.ClientPlayNetworkHandler;
 import net.minecraft.client.network.ClientPlayerEntity;
+import net.minecraft.component.DataComponentTypes;
+import net.minecraft.component.type.BlockStateComponent;
+import net.minecraft.component.type.ContainerComponent;
 import net.minecraft.entity.player.PlayerInventory;
+import net.minecraft.item.BlockItem;
+import net.minecraft.item.Item;
 import net.minecraft.item.ItemStack;
+import net.minecraft.item.Items;
+import net.minecraft.nbt.NbtCompound;
+import net.minecraft.nbt.NbtList;
 import net.minecraft.network.packet.c2s.play.ClickSlotC2SPacket;
 import net.minecraft.network.packet.c2s.play.ClientStatusC2SPacket;
 import net.minecraft.screen.PlayerScreenHandler;
 import net.minecraft.screen.slot.SlotActionType;
+import net.minecraft.state.property.Properties;
 import net.minecraft.util.collection.DefaultedList;
 import net.minecraft.util.math.BlockPos;
+import net.minecraft.util.math.Direction;
 
 import java.util.ArrayDeque;
 import java.util.ArrayList;
@@ -228,6 +239,7 @@ public class InventoryManager {
         // Always consume the reply, even when no printer session is running. Vanilla replies to
         // REQUEST_STATS in order on the same server thread that applies and publishes clicks.
         ClientStatusC2SPacket fence = InventoryFenceOrder.get(network).received();
+        if (fence != null && mc.getNetworkHandler() == network) Printer.onPlacementFence(fence);
         if (fence == null || pendingSwap == null || pendingSwap.fence != fence || mc.getNetworkHandler() != network) return;
         if (mc.player != null) ensureInventoryOwner(mc.player);
         PendingSwap swap = pendingSwap;
@@ -403,6 +415,74 @@ public class InventoryManager {
         return count;
     }
 
+    /** Match a schematic shulker by color and current contents, then retain the actual inventory material. */
+    public ItemStack resolveShulkerPlacementMaterial(BlockState target) {
+        ClientPlayerEntity player = mc.player;
+        if (player == null) return ItemStack.EMPTY;
+        Item item = target.getBlock().asItem();
+        Direction facing = target.get(Properties.FACING);
+        PlayerInventory inventory = player.getInventory();
+        for (int slot = 0; slot < 9; slot++) {
+            ItemStack stack = inventory.getStack(slot);
+            if (!isReservedHotbar(player, slot) && isEmptyShulkerMaterial(stack, item, facing)
+                    && (player.getAbilities().creativeMode || stack.getCount() > Printer.pendingSlotCount(slot, stack))) {
+                return stack.copyWithCount(1);
+            }
+        }
+        if (USABLE_SLOTS.isEmpty()) return ItemStack.EMPTY;
+        for (int slot = 9; slot < inventory.main.size(); slot++) {
+            ItemStack stack = inventory.getStack(slot);
+            if (isEmptyShulkerMaterial(stack, item, facing)) return stack.copyWithCount(1);
+        }
+        return ItemStack.EMPTY;
+    }
+
+    private static boolean isEmptyShulkerMaterial(ItemStack stack, Item item, Direction facing) {
+        if (!stack.isOf(item) || stack.contains(DataComponentTypes.CONTAINER_LOOT)
+                || stack.getOrDefault(DataComponentTypes.CONTAINER, ContainerComponent.DEFAULT)
+                        .streamNonEmpty().findAny().isPresent()) return false;
+        Direction fixedFacing = stack.getOrDefault(DataComponentTypes.BLOCK_STATE, BlockStateComponent.DEFAULT)
+                .getValue(Properties.FACING);
+        if (fixedFacing != null && fixedFacing != facing) return false;
+
+        // Translated boxes can carry a block-entity type with no payload. Older box data can
+        // also hold inventory outside the container component; accept only verified empty data.
+        var blockEntityData = stack.get(DataComponentTypes.BLOCK_ENTITY_DATA);
+        if (blockEntityData != null) {
+            NbtCompound data = blockEntityData.copyNbt();
+            if (!"minecraft:shulker_box".equals(data.getString("id")) || !hasEmptyShulkerData(data)) return false;
+        }
+
+        // Custom data is usually metadata (including ViaVersion's). Check known legacy
+        // inventory fields if present without comparing or discarding unrelated tags.
+        var customData = stack.get(DataComponentTypes.CUSTOM_DATA);
+        if (customData == null) return true;
+        NbtCompound nbt = customData.copyNbt();
+        return hasEmptyShulkerData(nbt) && (!nbt.contains("BlockEntityTag")
+                || nbt.get("BlockEntityTag") instanceof NbtCompound tag && hasEmptyShulkerData(tag));
+    }
+
+    private static boolean hasEmptyShulkerData(NbtCompound nbt) {
+        return hasNoShulkerItems(nbt) && (!nbt.contains("components")
+                || nbt.get("components") instanceof NbtCompound components && hasNoShulkerItems(components));
+    }
+
+    private static boolean hasNoShulkerItems(NbtCompound nbt) {
+        for (String key : nbt.getKeys()) {
+            switch (key) {
+                case "LootTable", "loot_table", "minecraft:container_loot", "container_loot" -> { return false; }
+                case "Items", "items", "minecraft:container", "container" -> {
+                    if (!(nbt.get(key) instanceof NbtList items) || !items.isEmpty()) return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    private static boolean isShulkerBoxItem(ItemStack stack) {
+        return stack.getItem() instanceof BlockItem item && item.getBlock() instanceof ShulkerBoxBlock;
+    }
+
     /** True when the material exists, even if moving it to the hotbar takes another tick. */
     public boolean hasMaterial(ItemStack stack) {
         ClientPlayerEntity player = mc.player;
@@ -523,9 +603,9 @@ public class InventoryManager {
         }
         if (unsettledSwap(player) != null || refillBackoff > 0) return false;
 
-        // Empty-hand interactions may use an existing empty slot. Never erase
-        // a stack to manufacture an empty hand, including in creative mode.
-        if (itemStack.isEmpty() || !player.getAbilities().creativeMode) {
+        // Shulker placement and empty-hand interactions use existing inventory,
+        // including if the resolved stack disappears before creative selection.
+        if (itemStack.isEmpty() || isShulkerBoxItem(itemStack) || !player.getAbilities().creativeMode) {
             swapToHotbar(player, itemStack, findRefillSlot(player, true, List.of()));
             return false;
         }
@@ -652,7 +732,9 @@ public class InventoryManager {
     }
 
     private int findReadyHotbarSlot(ClientPlayerEntity player, ItemStack itemStack, boolean requireAvailableCount) {
-        return findHotbarSlot(player, itemStack, true, requireAvailableCount);
+        // An older inventory snapshot can still show a used bucket or a placed box.
+        return findHotbarSlot(player, itemStack, true,
+                requireAvailableCount || itemStack.isOf(Items.WATER_BUCKET) || isShulkerBoxItem(itemStack));
     }
 
     private int findHotbarSlot(ClientPlayerEntity player, ItemStack itemStack, boolean checkReservation,

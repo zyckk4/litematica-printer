@@ -10,6 +10,7 @@ import net.minecraft.client.MinecraftClient;
 import net.minecraft.client.network.ClientPlayerEntity;
 import net.minecraft.component.DataComponentTypes;
 import net.minecraft.component.type.BlockStateComponent;
+import net.minecraft.entity.Entity;
 import net.minecraft.item.BlockItem;
 import net.minecraft.item.ItemPlacementContext;
 import net.minecraft.item.ItemStack;
@@ -181,11 +182,7 @@ public final class NativePlacementSolver {
         return remember(desired, solveRotations(target, desired, stack, hits, rotations));
     }
 
-    /** Aim through the empty cell at the first visible support without interrupting sprint. */
-    static Solution solveSprintingLeaf(BlockPos target, BlockState desired, ItemStack stack, double reach) {
-        if (!canSolve(target, stack)) return null;
-        ClientPlayerEntity player = MinecraftClient.getInstance().player;
-        reach = effectiveReach(reach);
+    public static Vec3d nextSprintEye(ClientPlayerEntity player) {
         // Project only for planning. The actual click is raycast again after vanilla movement.
         Vec3d motion = player.getVelocity();
         if (player.isOnGround()) {
@@ -194,8 +191,61 @@ public final class NativePlacementSolver {
             Block floor = player.getWorld().getBlockState(player.getVelocityAffectingPos()).getBlock();
             double drag = 0.91F * floor.getSlipperiness();
             if (drag > 0) motion = motion.multiply(1 / drag, 0, 1 / drag);
+        } else if (motion.y < 0) {
+            // A descending player can land before covering the full vertical step.
+            motion = Entity.adjustMovementForCollisions(player, motion, player.getBoundingBox(), player.getWorld(), List.of());
         }
-        Vec3d eye = player.getEyePos().add(motion);
+        return player.getEyePos().add(motion);
+    }
+
+    /** Jumping changes both reach and pitch before a leaf can be confirmed. In omni mode
+     * use a visible support as soon as it is reachable, without redirecting a jump. */
+    static Solution solveJumpingLeaf(BlockPos target, BlockState desired, ItemStack stack, double reach) {
+        if (!canSolve(target, stack)) return null;
+        var player = MinecraftClient.getInstance().player;
+        // As a back wall comes into reach, its top edge can be visible above an
+        // adjacent pending leaf a tick before the usual face samples are clear.
+        Vec3d eye = nextSprintEye(player);
+        reach = effectiveReach(reach);
+        for (Direction side : Direction.Type.HORIZONTAL) {
+            BlockPos support = target.offset(side);
+            Direction face = side.getOpposite();
+            Vec3d center = support.toCenterPos().add(Vec3d.of(face.getVector()).multiply(0.5));
+            double u = face.getAxis() == Direction.Axis.X ? eye.z - center.z : eye.x - center.x;
+            Vec3d sample = offset(center, face, MathHelper.clamp(u, -0.45, 0.45), 0.48);
+            Solution solution = visibleLeafSupport(target, desired, stack,
+                    new BlockHitResult(sample, face, support, false), reach, eye, player.getYaw(), player.getPitch());
+            if (solution != null) return solution;
+        }
+        for (HitCandidate candidate : candidates(target, desired, reach, false, true)) {
+            Solution solution = visibleLeafSupport(target, desired, stack, candidate.hit(), reach, player.getEyePos(),
+                    player.getYaw(), player.getPitch());
+            if (solution != null) return solution;
+        }
+        return null;
+    }
+
+    private static Solution visibleLeafSupport(BlockPos target, BlockState desired, ItemStack stack,
+                                               BlockHitResult hit, double reach, Vec3d eye, float yaw, float pitch) {
+        MinecraftClient mc = MinecraftClient.getInstance();
+        if (!hit.getBlockPos().offset(hit.getSide()).equals(target) || !isSupport(hit.getBlockPos())
+                || !validHit(target, eye, hit, reach) || Printer.hasPendingBlockOnRay(eye, hit.getPos())) return null;
+        Vec3d end = hit.getPos().add(hit.getPos().subtract(eye).normalize().multiply(0.001));
+        BlockHitResult first = mc.world.raycast(new RaycastContext(eye, end,
+                RaycastContext.ShapeType.OUTLINE, RaycastContext.FluidHandling.NONE, mc.player));
+        if (first.getType() != HitResult.Type.BLOCK || !first.getBlockPos().equals(hit.getBlockPos())
+                || first.getSide() != hit.getSide() || !validHit(target, eye, first, reach)) return null;
+        BlockState result = simulate(target, stack, first, yaw, pitch);
+        if (!matchesNextPlacement(mc.world, target, desired, result)) return null;
+        return new Solution(first, result, yaw, pitch, 0, false, true, false, true);
+    }
+
+    /** Aim through the empty cell at the first visible support without interrupting sprint. */
+    static Solution solveSprintingLeaf(BlockPos target, BlockState desired, ItemStack stack, double reach) {
+        if (!canSolve(target, stack)) return null;
+        ClientPlayerEntity player = MinecraftClient.getInstance().player;
+        reach = effectiveReach(reach);
+        Vec3d eye = nextSprintEye(player);
         Box cell = new Box(target);
         Vec3d start = new Vec3d(eye.x, target.getY() + 0.5, eye.z);
         for (int step : MOVING_STEPS) {
@@ -360,6 +410,10 @@ public final class NativePlacementSolver {
                                        double reach, float yaw, float pitch) {
         if (solution == null || !canSolve(target, stack)) return null;
         MinecraftClient mc = MinecraftClient.getInstance();
+        if (solution.visibleSupport()) {
+            return visibleLeafSupport(target, desired, stack, solution.hit(), effectiveReach(reach),
+                    mc.player.getEyePos(), yaw, pitch);
+        }
         if (solution.aimedSupport()) {
             return aimAtSupport(target, desired, stack, effectiveReach(reach), mc.player.getEyePos(),
                     yaw, pitch, solution.yawStep());
@@ -695,7 +749,11 @@ public final class NativePlacementSolver {
     private record Rotation(float yaw, float pitch, int step) {}
 
     public record Solution(BlockHitResult hit, BlockState predicted, float yaw, float pitch,
-                           int yawStep, boolean airPlace, boolean anyRotation, boolean aimedSupport) {
+                           int yawStep, boolean airPlace, boolean anyRotation, boolean aimedSupport, boolean visibleSupport) {
+        public Solution(BlockHitResult hit, BlockState predicted, float yaw, float pitch,
+                        int yawStep, boolean airPlace, boolean anyRotation, boolean aimedSupport) {
+            this(hit, predicted, yaw, pitch, yawStep, airPlace, anyRotation, aimedSupport, false);
+        }
         public Solution(BlockHitResult hit, BlockState predicted, float yaw, float pitch,
                         int yawStep, boolean airPlace, boolean anyRotation) {
             this(hit, predicted, yaw, pitch, yawStep, airPlace, anyRotation, false);

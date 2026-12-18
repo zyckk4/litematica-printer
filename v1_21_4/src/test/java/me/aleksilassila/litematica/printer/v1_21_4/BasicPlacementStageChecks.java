@@ -187,6 +187,10 @@ final class BasicPlacementStageChecks {
     private record Case(BlockState desired, Block base) {}
 
     private static final class Schematic extends WorldSchematic {
+        @Override public <T extends net.minecraft.entity.Entity> java.util.List<T> getEntitiesByClass(
+                Class<T> type, net.minecraft.util.math.Box box, java.util.function.Predicate<? super T> predicate) {
+            return java.util.List.of();
+        }
         private BlockState desired;
         private Schematic() { super(null, null, null, null); }
         @Override public BlockState getBlockState(BlockPos pos) {

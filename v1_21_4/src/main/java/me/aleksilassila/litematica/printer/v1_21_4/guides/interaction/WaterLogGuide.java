@@ -4,6 +4,7 @@ import fi.dy.masa.litematica.data.DataManager;
 import fi.dy.masa.litematica.world.SchematicWorldHandler;
 import me.aleksilassila.litematica.printer.v1_21_4.LitematicaMixinMod;
 import me.aleksilassila.litematica.printer.v1_21_4.MovementHandler;
+import me.aleksilassila.litematica.printer.v1_21_4.NativePlacementSolver;
 import me.aleksilassila.litematica.printer.v1_21_4.Printer;
 import me.aleksilassila.litematica.printer.v1_21_4.SchematicBlockState;
 import me.aleksilassila.litematica.printer.v1_21_4.actions.Action;
@@ -143,8 +144,8 @@ public class WaterLogGuide extends Guide {
             if (current != null || !PrinterConfig.PRINTER_GRIM_ROTATION.getBooleanValue()) return current;
             // During a jump the leaf can move across the entire ray between planning and item use.
             // The final check still uses the actual post-travel eyes on both client and server.
-            if (player.isSprinting() && !player.isOnGround() && targetState.getBlock() instanceof LeavesBlock) {
-                eye = eye.add(player.getVelocity());
+            if (player.isSprinting() && targetState.getBlock() instanceof LeavesBlock) {
+                eye = NativePlacementSolver.nextSprintEye(player);
             }
             var boxes = state.world.getBlockState(state.blockPos)
                     .getOutlineShape(state.world, state.blockPos, ShapeContext.of(player)).getBoundingBoxes();
@@ -158,13 +159,15 @@ public class WaterLogGuide extends Guide {
                 for (Box local : boxes) {
                     Box box = local.offset(state.blockPos);
                     if (player.isSprinting() && targetState.getBlock() instanceof LeavesBlock && eye.y > box.maxY) {
-                        // Near the end of a pass, aiming at centre distance can overshoot after travel.
-                        // Aim inside the leaf face, leaving room for both axes on diagonal runs.
+                        // Use the midpoint of the portion of the ray inside the inset top face.
+                        // A fixed offset from the near edge can overshoot a thin diagonal slice.
                         Vec3d start = new Vec3d(eye.x, box.getCenter().y, eye.z);
-                        Vec3d end = start.add(player.getRotationVector(0, yaw).multiply(limit));
-                        Vec3d entry = box.raycast(start, end).orElse(null);
-                        if (entry != null) {
-                            double depth = start.distanceTo(entry) + 0.2;
+                        Vec3d end = start.add(player.getRotationVector(0, yaw).multiply(limit + 2));
+                        Box top = box.contract(LEAF_INSET, 0, LEAF_INSET);
+                        Vec3d entry = top.raycast(start, end).orElse(null);
+                        Vec3d exit = top.raycast(end, start).orElse(null);
+                        if (entry != null && exit != null) {
+                            double depth = (start.distanceTo(entry) + start.distanceTo(exit)) * 0.5;
                             float pitch = (float) Math.toDegrees(Math.atan2(eye.y - box.maxY, depth));
                             Aim aim = raycastAim(player, eye, yaw, pitch, reach, limit);
                             if (aim != null) return aim;

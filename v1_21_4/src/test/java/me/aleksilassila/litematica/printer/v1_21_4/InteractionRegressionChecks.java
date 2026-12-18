@@ -46,6 +46,7 @@ import net.minecraft.registry.RegistryKeys;
 import net.minecraft.registry.RegistryWrapper;
 import net.minecraft.registry.SimpleRegistry;
 import net.minecraft.registry.entry.RegistryEntry;
+import net.minecraft.network.packet.c2s.play.PlayerMoveC2SPacket;
 import net.minecraft.screen.PlayerScreenHandler;
 import net.minecraft.screen.ScreenHandler;
 import net.minecraft.screen.slot.Slot;
@@ -713,12 +714,19 @@ public final class InteractionRegressionChecks {
         set(ClientWorld.class, world, "pendingUpdateManager", new PendingUpdateManager());
         set(Entity.class, player, "world", world);
         set(Entity.class, player, "pos", new Vec3d(0.5, 64.0, 0.5));
+        set(ClientPlayerEntity.class, player, "lastX", 0.5D);
+        set(ClientPlayerEntity.class, player, "lastBaseY", 64.0D);
+        set(ClientPlayerEntity.class, player, "lastZ", 0.5D);
+        set(Entity.class, player, "onGround", true);
+        set(Entity.class, player, "velocity", Vec3d.ZERO);
         set(Entity.class, player, "standingEyeHeight", 1.62F);
         set(Entity.class, player, "boundingBox", new Box(0.2, 64, 0.2, 0.8, 65.8, 0.8));
         set(ClientPlayerEntity.class, player, "lastPlayerInput", PlayerInput.DEFAULT);
         player.input = new Input();
         GameOptions options = (GameOptions) fixture.unsafe.allocateInstance(GameOptions.class);
         set(GameOptions.class, options, "sneakKey", fixture.unsafe.allocateInstance(KeyBinding.class));
+        for (String key : List.of("forwardKey", "backKey", "leftKey", "rightKey", "jumpKey"))
+            set(GameOptions.class, options, key, fixture.unsafe.allocateInstance(KeyBinding.class));
         set(MinecraftClient.class, client, "options", options);
         player.cooldowns = new ItemCooldownManager();
         player.reach = 4.5;
@@ -768,6 +776,7 @@ public final class InteractionRegressionChecks {
             PrinterConfig.PRINTER_GRIM_ROTATION.setBooleanValue(true);
             PrinterPlacementContext context = (PrinterPlacementContext) fixture.unsafe.allocateInstance(PrinterPlacementContext.class);
             Action block = new ProbeBlockAction(context);
+            checkMovingBucketSight(fixture, schematic, world);
             Action item = checkWaterloggingGuards(fixture, schematic);
             set(ClientPlayerEntity.class, player, "lastSneaking", true);
             check(!item.send(client, player), "Bucket fired before the 1.21.4 server sneak command was released");
@@ -775,6 +784,15 @@ public final class InteractionRegressionChecks {
             world.dimension = dimensions.getOrThrow(DimensionTypes.THE_NETHER).value();
             check(!item.send(client, player), "Bucket fired in a dimension where the water would evaporate");
             world.dimension = dimensions.getOrThrow(DimensionTypes.OVERWORLD).value();
+            set(Entity.class, player, "onGround", false);
+            int movePackets = fixture.network.movementPackets;
+            check(!item.send(client, player) && fixture.network.movementPackets == movePackets,
+                    "Airborne legacy bucket turned toward an offscreen target");
+            set(Entity.class, player, "onGround", true);
+            client.options.jumpKey.setPressed(true);
+            check(!item.send(client, player) && fixture.network.movementPackets == movePackets,
+                    "Legacy bucket added a movement packet on the jump tick");
+            client.options.jumpKey.setPressed(false);
             checkBucketHit(fixture, schematic, item);
             checkSharedInteractionBudget(fixture, item, block, limiter, target, dry);
             fixture.interaction.throwOnUse = false;
@@ -796,6 +814,92 @@ public final class InteractionRegressionChecks {
             limiter.reset();
             Printer.blockPosTimeout.clear();
             Printer.blockPosTimeout.addAll(previousTimeouts);
+        }
+    }
+
+    private static void checkMovingBucketSight(Fixture fixture, FixtureSchematic schematic, FixtureWorld world) throws Exception {
+        var player = fixture.player;
+        var target = schematic.target;
+        var oldSchematic = schematic.desired;
+        var oldBlocks = new HashMap<>(world.blocks);
+        var oldPos = player.getPos();
+        int oldSlot = player.inventory.selectedSlot;
+        float yaw = player.getYaw(), pitch = player.getPitch();
+        boolean autoAim = PrinterConfig.PRINTER_GRIM_ROTATION.getBooleanValue();
+        boolean waterlogging = PrinterConfig.WATERLOGGING.getBooleanValue();
+        try {
+            PrinterConfig.PRINTER_GRIM_ROTATION.setBooleanValue(false);
+            PrinterConfig.WATERLOGGING.setBooleanValue(true);
+            var leaf = Blocks.OAK_LEAVES.getDefaultState();
+            var stone = Blocks.STONE.getDefaultState();
+            schematic.desired = leaf.with(Properties.WATERLOGGED, true);
+            world.blocks.clear();
+            world.blocks.put(target, leaf);
+            world.blocks.put(target.east(), stone);
+            player.inventory.selectedSlot = 2;
+            // A multi-turn yaw rounds differently after the Folia angle wrap on 1.21.4.
+            player.setYaw(-739.281F);
+            player.setPitch(0);
+            var water = WaterLogGuide.whileMoving(new SchematicBlockState(world, schematic, target));
+            set(Entity.class, player, "pos", new Vec3d(0.12569711360653624, 64, 0.5));
+            check(!water.canExecute(player), "Client ray hit the leaf but Folia would pour against the neighboring stone");
+
+            player.setYaw(-19.281F);
+            set(Entity.class, player, "pos", new Vec3d(0.12565, 64, 0.5));
+            set(ClientPlayerEntity.class, player, "lastX", 0.12575D);
+            check(water.canExecute(player) && !water.execute(player).getFirst().send(fixture.client, player),
+                    "A sub-threshold movement left the last reported eye looking at stone");
+            player.sprinting = true;
+            player.setYaw(-45);
+            player.setPitch(37.235F);
+            set(Entity.class, player, "pos", new Vec3d(target.getX() - 0.69, target.getY() + 1, target.getZ() - 1.5));
+            check(!water.canExecute(player), "Sprinting bucket accepted a grazing hit on the edge of the leaf");
+            player.setPitch(35);
+            set(Entity.class, player, "pos", new Vec3d(target.getX() - 1.2, target.getY() + 1, target.getZ() - 1.5));
+            check(water.canExecute(player), "A sprinting bucket refused the interior of a clear leaf face");
+            player.sprinting = false;
+            player.setPitch(0);
+            set(Entity.class, player, "pos", oldPos);
+            set(ClientPlayerEntity.class, player, "lastX", oldPos.x);
+            player.setYaw(0);
+            var action = water.execute(player).getFirst();
+            for (var pos : List.of(target.south(), target.north())) {
+                var click = new BlockHitResult(pos.toCenterPos(), Direction.UP, pos, false);
+                Printer.trackNativeUseOn(pos, stone, new ItemStack(Blocks.STONE), 1, click);
+                check(water.canExecute(player) == pos.equals(target.south()), "Bucket ignored the depth of a pending stone");
+                if (pos.equals(target.north())) {
+                    check(!action.send(fixture.client, player), "Already-planned bucket passed through an in-flight placement");
+                }
+                Printer.confirmNativePlacement(pos, stone);
+                Printer.acknowledgeBlockActions(1);
+            }
+            world.blocks.put(target.north(), stone);
+            check(!water.canExecute(player), "Confirmed foreground stone failed to occlude a leaf");
+            world.blocks.remove(target.north());
+            check(water.canExecute(player), "Clear ray did not become usable after the stone was removed");
+            BlockPos feet = BlockPos.ofFloored(player.getPos());
+            world.blocks.put(feet, stone);
+            check(!action.send(fixture.client, player), "Bucket was sent while the player overlapped confirmed stone");
+            world.blocks.remove(feet);
+            // From the current eyes the center ray passes just west of the front stone.
+            // The legacy item-only path retains the previous feet, less than 0.0002 blocks away.
+            world.blocks.put(target.north().east(), stone);
+            set(Entity.class, player, "pos", new Vec3d(1.49957, 64, 0.5));
+            set(ClientPlayerEntity.class, player, "lastX", 1.49975D);
+            var standing = new WaterLogGuide(new SchematicBlockState(world, schematic, target));
+            check(standing.canExecute(player) && !standing.execute(player).getFirst().send(fixture.client, player),
+                    "Standing item-only use ignored the reported eye at the edge of a stone");
+        } finally {
+            set(Entity.class, player, "pos", oldPos);
+            set(ClientPlayerEntity.class, player, "lastX", oldPos.x);
+            player.setYaw(yaw);
+            player.setPitch(pitch);
+            player.inventory.selectedSlot = oldSlot;
+            schematic.desired = oldSchematic;
+            world.blocks.clear();
+            world.blocks.putAll(oldBlocks);
+            PrinterConfig.PRINTER_GRIM_ROTATION.setBooleanValue(autoAim);
+            PrinterConfig.WATERLOGGING.setBooleanValue(waterlogging);
         }
     }
 
@@ -856,7 +960,7 @@ public final class InteractionRegressionChecks {
         return item;
     }
 
-    private static void checkBucketHit(Fixture fixture, FixtureSchematic schematic, Action item) {
+    private static void checkBucketHit(Fixture fixture, FixtureSchematic schematic, Action item) throws Exception {
         MinecraftClient client = fixture.client;
         FixturePlayer player = fixture.player;
         FixtureWorld world = (FixtureWorld) client.world;
@@ -881,16 +985,37 @@ public final class InteractionRegressionChecks {
         check(client.crosshairTarget == originalCrosshair
                 && player.input.playerInput.equals(PlayerInput.DEFAULT), "Bucket use changed crosshair or input");
         check(Printer.blockPosTimeout.stream().anyMatch(entry -> entry.pos.equals(target)), "Wrong target cooldown");
-        player.inventory.main.set(2, new ItemStack(Items.WATER_BUCKET));
+        ItemStack full = new ItemStack(Items.WATER_BUCKET);
+        check(Printer.pendingSlotCount(2, full) == 1, "Vanilla's predicted exchange lost the dispatched bucket debit");
+        player.inventory.main.set(2, full);
+        Printer.observeHotbarContent(2, full);
         check(!item.send(client, player),
                 "Waterlogged twice while waiting for the authoritative block update");
         check(fixture.network.uses.size() == 1, "Sent another bucket before server confirmation");
-        // Simulate an authoritative rejection so this dry position is eligible for the budget checks below.
+        // A previous inventory snapshot can show a full bucket after the world has already replied.
         Printer.confirmNativePlacement(target, world.getBlockState(target));
+        check(!Printer.inventoryManager.hasReadyHotbarMaterial(full), "World update made a stale full bucket reusable");
+        player.inventory.main.set(3, full.copy());
+        check(Printer.inventoryManager.select(full) && player.inventory.selectedSlot == 3,
+                "An unsettled bucket slot blocked the next full bucket");
+        player.inventory.main.set(3, ItemStack.EMPTY);
+        check(!Printer.inventoryManager.select(full), "Selection fell back to the unsettled bucket");
+        confirmReturnedBucket(fixture, full);
+    }
+
+    private static void confirmReturnedBucket(Fixture fixture, ItemStack full) throws Exception {
+        var manager = Printer.inventoryManager;
+        check(manager.requestStockReadback(2), "Could not request the rejected bucket's slot contents");
+        manager.onInventoryReadbackBarrier(fixture.network);
+        publishInventory(fixture, manager);
+        manager.onInventoryReadbackBarrier(fixture.network);
+        Printer.acknowledgeBlockActions(fixture.network.uses.getLast().getSequence());
+        check(manager.select(full) && fixture.player.inventory.selectedSlot == 2,
+                "A confirmed full bucket stayed reserved after rejection");
     }
 
     private static void checkSharedInteractionBudget(Fixture fixture, Action item, Action block,
-                                                    PlacementRateLimiter limiter, BlockPos target, BlockState dry) {
+                                                    PlacementRateLimiter limiter, BlockPos target, BlockState dry) throws Exception {
         MinecraftClient client = fixture.client;
         FixturePlayer player = fixture.player;
         FixtureInteraction interaction = fixture.interaction;
@@ -904,31 +1029,42 @@ public final class InteractionRegressionChecks {
         check(!item.send(client, player), "Item use obtained a fresh rolling budget on tick change");
         PrinterConfig.INTERACTION_WINDOW_LIMIT.setIntegerValue(3);
         check(item.send(client, player), "Raising the configured budget did not allow the remaining item use");
+        Printer.acknowledgeBlockActions(fixture.network.uses.getLast().getSequence());
+        Printer.confirmNativePlacement(target, dry.with(Properties.WATERLOGGED, true));
+        Printer.observeHotbarContent(2, player.getMainHandStack());
         check(!block.send(client, player), "Live limit change reset production usage");
         check(interaction.itemUses == 2 && interaction.blockUses == 1, "Wrong number of production interactions");
-        Printer.confirmNativePlacement(target, dry);
         player.inventory.main.set(2, new ItemStack(Items.WATER_BUCKET));
 
         limiter.reset();
         PrinterConfig.NATIVE_BURST.setIntegerValue(1);
         PrinterConfig.INTERACTION_WINDOW_LIMIT.setIntegerValue(9);
         check(item.send(client, player), "First item use under one-per-tick burst denied");
+        Printer.observeHotbarContent(2, player.getMainHandStack());
+        Printer.confirmNativePlacement(target, dry.with(Properties.WATERLOGGED, true));
+        Printer.acknowledgeBlockActions(fixture.network.uses.getLast().getSequence());
         check(!block.send(client, player), "Block interaction ignored item-use burst consumption");
         player.age++;
         check(block.send(client, player), "Next tick did not refresh the shared interaction burst");
-        Printer.confirmNativePlacement(target, dry);
         player.inventory.main.set(2, new ItemStack(Items.WATER_BUCKET));
 
         limiter.reset();
         PrinterConfig.NATIVE_BURST.setIntegerValue(9);
         PrinterConfig.INTERACTION_WINDOW_LIMIT.setIntegerValue(1);
-        interaction.rejectItemUse = true;
+        ItemStack full = player.getMainHandStack();
+        player.cooldowns.set(full, 5);
         int priorUses = interaction.itemUses;
+        int priorPackets = fixture.network.uses.size();
         check(!item.send(client, player), "Rejected item-use result was reported as successful");
         check(interaction.itemUses == priorUses + 1, "Rejected attempt never reached interaction manager");
+        check(fixture.network.uses.size() == priorPackets + 1 && Printer.pendingSlotCount(2, full) == 1,
+                "A dispatched bucket that returned PASS lost its inventory reservation");
+        player.inventory.selectedSlot = 1;
         check(!block.send(client, player), "An attempted item use refunded its network budget after rejection");
         check(player.getYaw() == 90 && player.getPitch() == 0, "Rejected bucket use turned the camera");
-        interaction.rejectItemUse = false;
+        player.cooldowns.remove(player.cooldowns.getGroup(full));
+        Printer.confirmNativePlacement(target, dry);
+        confirmReturnedBucket(fixture, full);
         interaction.throwOnUse = true;
         limiter.reset();
         try {
@@ -965,6 +1101,9 @@ public final class InteractionRegressionChecks {
         check(guide.execute(player).getFirst().send(fixture.client, player), "Failed to waterlog scaffolding after selecting a bucket");
         check(fixture.network.uses.size() == packets + 1 && target.equals(world.emptiedAt),
                 "Used the old scaffolding outline and aimed through its hollow center");
+        Printer.observeHotbarContent(2, player.getMainHandStack());
+        Printer.confirmNativePlacement(target, schematic.desired);
+        Printer.acknowledgeBlockActions(fixture.network.uses.getLast().getSequence());
     }
 
     private static void checkMovingInteractions(Fixture fixture, FixtureWorld world, FixtureSchematic schematic,
@@ -1025,8 +1164,14 @@ public final class InteractionRegressionChecks {
             world.blocks.put(target, dry);
             schematic.desired = dry.with(Properties.WATERLOGGED, true);
             player.inventory.main.set(2, new ItemStack(Items.WATER_BUCKET));
+            player.setYaw(90);
+            var water = WaterLogGuide.whileMoving(new SchematicBlockState(world, schematic, target));
+            check(!water.canExecute(player), "Moving bucket selected an offscreen target");
+            player.setYaw(0);
+            player.setPitch(7);
             check(schedule(printer), "Moving waterlogging was not scheduled");
             int uses = fixture.network.uses.size();
+            int movements = fixture.network.movementPackets;
             world.blocks.put(target.north(), Blocks.STONE.getDefaultState());
             printer.flushNativePlacements();
             check(fixture.network.uses.size() == uses, "Moving bucket did not revalidate its ray after movement");
@@ -1034,7 +1179,14 @@ public final class InteractionRegressionChecks {
             check(schedule(printer), "Reachable moving bucket failed rescan");
             printer.flushNativePlacements();
             check(fixture.network.uses.size() == uses + 1 && target.equals(world.emptiedAt), "Moving bucket missed target");
+            PlayerInteractItemC2SPacket use = fixture.network.uses.getLast();
+            check(use.getYaw() == 0 && use.getPitch() == 7 && player.getPitch() == 7,
+                    "Moving bucket used a different view from the walking player");
+            check(fixture.network.movementPackets == movements, "Moving bucket emitted an extra movement packet");
             Printer.confirmNativePlacement(target, schematic.desired);
+            Printer.acknowledgeBlockActions(fixture.network.uses.getLast().getSequence());
+            Printer.observeHotbarContent(player.inventory.selectedSlot, player.getMainHandStack());
+            player.setPitch(0);
 
             world.blocks.clear();
             BlockState rail = Blocks.RAIL.getDefaultState();
@@ -1056,6 +1208,7 @@ public final class InteractionRegressionChecks {
             check(fixture.network.blockPackets.size() == clicks + 1 && Printer.hasPendingPlacement(target),
                     "Supported moving rail was not sent");
             Printer.confirmNativePlacement(target, rail);
+            Printer.acknowledgeBlockActions(fixture.network.blockPackets.getLast().getSequence());
 
             schematic.desired = rail.with(Properties.RAIL_SHAPE, net.minecraft.block.enums.RailShape.ASCENDING_EAST);
             check(MovingPrinterAction.railPlacementSeed(new SchematicBlockState(world, schematic, target), (AbstractRailBlock) Blocks.RAIL) == null,
@@ -1137,6 +1290,7 @@ public final class InteractionRegressionChecks {
             check(Printer.hasPendingPlacement(target), "An inside support update confirmed the outside target");
             world.blocks.put(target, stone);
             Printer.confirmNativePlacement(target, stone);
+            Printer.acknowledgeBlockActions(packet.getSequence());
             check(!Printer.hasPendingPlacement(target), "Outside target update did not clear its pending placement");
 
             world.blocks.remove(target);
@@ -1306,6 +1460,10 @@ public final class InteractionRegressionChecks {
     }
 
     private static final class FixtureSchematic extends WorldSchematic {
+        @Override public <T extends net.minecraft.entity.Entity> java.util.List<T> getEntitiesByClass(
+                Class<T> type, net.minecraft.util.math.Box box, java.util.function.Predicate<? super T> predicate) {
+            return java.util.List.of();
+        }
         private BlockPos target;
         private BlockState desired;
         private Map<BlockPos, BlockState> neighbors;
@@ -1341,6 +1499,11 @@ public final class InteractionRegressionChecks {
             return net.minecraft.resource.featuretoggle.FeatureFlags.VANILLA_FEATURES;
         }
         @Override public boolean doesNotIntersectEntities(Entity except, net.minecraft.util.shape.VoxelShape shape) { return true; }
+        @Override public Iterable<net.minecraft.util.shape.VoxelShape> getBlockCollisions(Entity entity, Box box) {
+            return blocks.entrySet().stream()
+                    .map(entry -> entry.getValue().getCollisionShape(this, entry.getKey()).offset(Vec3d.of(entry.getKey())))
+                    .filter(shape -> shape.getBoundingBoxes().stream().anyMatch(box::intersects)).toList();
+        }
         @Override public DimensionType getDimension() { return dimension; }
         @Override public void playSound(PlayerEntity source, BlockPos pos, SoundEvent sound, SoundCategory cat, float volume, float pitch) {
             emptiedAt = pos.toImmutable();
@@ -1352,6 +1515,7 @@ public final class InteractionRegressionChecks {
         private PlayerAbilities abilities;
         private ItemStack offhand;
         private boolean sneaking;
+        private boolean sprinting;
         private int swings;
         private ItemCooldownManager cooldowns;
         private double reach;
@@ -1362,7 +1526,7 @@ public final class InteractionRegressionChecks {
         @Override public boolean isSneaking() { return sneaking; }
         @Override public boolean isAlive() { return true; }
         @Override public boolean isUsingItem() { return false; }
-        @Override public boolean isSprinting() { return false; }
+        @Override public boolean isSprinting() { return sprinting; }
         @Override public boolean isDescending() { return sneaking; }
         @Override public double getBlockInteractionRange() { return reach; }
         @Override public ItemStack getMainHandStack() { return inventory.main.get(inventory.selectedSlot); }
@@ -1380,6 +1544,7 @@ public final class InteractionRegressionChecks {
         @Override public net.minecraft.client.network.PlayerListEntry getPlayerListEntry(java.util.UUID uuid) { return null; }
         private List<PlayerInteractItemC2SPacket> uses;
         private List<PlayerInteractBlockC2SPacket> blockPackets;
+        private int movementPackets;
         private int handSwaps;
         private int inventorySwaps;
         private int inventoryReadbacks;
@@ -1388,6 +1553,7 @@ public final class InteractionRegressionChecks {
         private ClickSlotC2SPacket latestSwap;
         private ClickSlotC2SPacket latestReadback;
         @Override public void sendPacket(Packet<?> packet) {
+            if (packet instanceof PlayerMoveC2SPacket) movementPackets++;
             if (packet instanceof PlayerInteractItemC2SPacket use) uses.add(use);
             if (packet instanceof PlayerInteractBlockC2SPacket use && blockPackets != null) blockPackets.add(use);
             if (packet instanceof PlayerActionC2SPacket action
@@ -1419,7 +1585,6 @@ public final class InteractionRegressionChecks {
         private int creativeWrites;
         private int itemUses;
         private int blockUses;
-        private boolean rejectItemUse;
         private boolean throwOnUse;
         private FixtureInteraction() { super(null, null); }
         @Override public void clickSlot(int syncId, int slotId, int button, SlotActionType type, PlayerEntity player) {
@@ -1429,7 +1594,7 @@ public final class InteractionRegressionChecks {
         @Override public ActionResult interactItem(PlayerEntity player, Hand hand) {
             itemUses++;
             if (throwOnUse) throw new IllegalStateException("test bucket failure");
-            return rejectItemUse ? ActionResult.FAIL : super.interactItem(player, hand);
+            return super.interactItem(player, hand);
         }
         @Override public ActionResult interactBlock(ClientPlayerEntity player, Hand hand, BlockHitResult hit) {
             blockUses++;

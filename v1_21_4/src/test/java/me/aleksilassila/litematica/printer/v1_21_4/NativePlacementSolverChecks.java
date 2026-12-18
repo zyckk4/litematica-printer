@@ -942,11 +942,46 @@ public final class NativePlacementSolverChecks {
             fixture.moveTo(new Vec3d(1.6, 64, 0.5));
             check(NativePlacementSolver.revalidate(target, wet, stack, plan, 4.5) == null,
                     "A ray into the next cell fell back to an unrelated support");
+            player.onGround = false;
+            fixture.world.blocks.put(new BlockPos(1, 63, 0), Blocks.STONE.getDefaultState());
+            fixture.moveTo(new Vec3d(1.3, 64.121, 0.5));
+            player.setVelocity(new Vec3d(0.30, -0.445, 0));
+            check(Math.abs(NativePlacementSolver.nextSprintEye(player).y - (player.getEyePos().y - 0.121)) < 1.0E-6,
+                    "Projected bucket eye dropped through the floor on landing");
+            fixture.moveTo(new Vec3d(-0.18, 64.495, 0.5));
+            player.setVelocity(new Vec3d(0.304, 0, 0));
+            var early = NativePlacementSolver.solveJumpingLeaf(target, wet, stack, 4.5);
+            check(early != null && early.hit().getPos().y > 63.95
+                            && NativePlacementSolver.revalidate(target, wet, stack, early, 4.5) == null,
+                    "Predicted support must wait for the player to enter actual reach");
+            fixture.moveTo(new Vec3d(0.124, 64.495, 0.5));
+            check(NativePlacementSolver.revalidate(target, wet, stack, early, 4.5) != null,
+                    "The newly reachable upper edge was not usable after travel");
+            player.setVelocity(Vec3d.ZERO);
+            fixture.moveTo(new Vec3d(1.6, 64.8, 0.5));
+            var jump = NativePlacementSolver.solveJumpingLeaf(target, wet, stack, 4.5);
+            check(jump != null && !jump.airPlace() && jump.anyRotation()
+                            && jump.hit().getBlockPos().offset(jump.hit().getSide()).equals(target),
+                    "Jumping leaf did not select a visible support for its own cell");
+            check(NativePlacementSolver.revalidate(target, wet, stack, jump, 4.5) != null,
+                    "Unchanged visible support failed revalidation");
+            BlockPos support = jump.hit().getBlockPos();
+            fixture.world.blocks.put(support, Blocks.HOPPER.getDefaultState());
+            check(NativePlacementSolver.revalidate(target, wet, stack, jump, 4.5) == null,
+                    "Jumping leaf used a replacement container or switched to a different face");
+            fixture.world.blocks.put(support, Blocks.STONE.getDefaultState());
+            for (int x = 0; x < 6; x++) {
+                for (int y = 64; y <= 67; y++) fixture.world.blocks.put(new BlockPos(x, y, 1), Blocks.STONE.getDefaultState());
+            }
+            check(NativePlacementSolver.revalidate(target, wet, stack, jump, 4.5) == null
+                            && NativePlacementSolver.solveJumpingLeaf(target, wet, stack, 4.5) == null,
+                    "Jumping leaf crossed a wall");
             fixture.world.blocks.clear();
             fixture.world.blocks.put(target.down(), Blocks.HOPPER.getDefaultState());
             check(!NativePlacementSolver.hasClickableSupport(target),
                     "An interactive neighbor suppressed unsupported placement");
         } finally {
+            player.onGround = true;
             player.input = input;
             player.setVelocity(Vec3d.ZERO);
         }
@@ -1266,6 +1301,11 @@ public final class NativePlacementSolverChecks {
         @Override public int getHeight() { return 384; }
         @Override public FeatureSet getEnabledFeatures() { return FeatureFlags.VANILLA_FEATURES; }
         @Override public WorldBorder getWorldBorder() { return border; }
+        @Override public Iterable<VoxelShape> getBlockCollisions(Entity entity, Box box) {
+            return blocks.entrySet().stream().map(entry -> entry.getValue().getCollisionShape(this, entry.getKey())
+                    .offset(entry.getKey().getX(), entry.getKey().getY(), entry.getKey().getZ()))
+                    .filter(shape -> !shape.isEmpty() && shape.getBoundingBox().intersects(box)).toList();
+        }
         @Override public boolean isInBuildLimit(BlockPos pos) { return pos.getY() >= -64 && pos.getY() < 320; }
         @Override public boolean doesNotIntersectEntities(Entity except, VoxelShape shape) {
             if (player == except) return true;

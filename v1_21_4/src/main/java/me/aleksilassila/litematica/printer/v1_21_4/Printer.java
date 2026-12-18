@@ -10,6 +10,7 @@ import me.aleksilassila.litematica.printer.v1_21_4.config.PrinterConfig;
 import me.aleksilassila.litematica.printer.v1_21_4.guides.Guide;
 import me.aleksilassila.litematica.printer.v1_21_4.guides.Guides;
 import me.aleksilassila.litematica.printer.v1_21_4.guides.interaction.LogStrippingGuide;
+import me.aleksilassila.litematica.printer.v1_21_4.guides.interaction.WaterLogGuide;
 import me.aleksilassila.litematica.printer.v1_21_4.implementation.PrinterPlacementContext;
 import me.aleksilassila.litematica.printer.v1_21_4.implementation.actions.AirPlaceAction;
 import me.aleksilassila.litematica.printer.v1_21_4.actions.ActionChain;
@@ -18,14 +19,18 @@ import me.aleksilassila.litematica.printer.v1_21_4.actions.PrepareLook;
 import me.aleksilassila.litematica.printer.v1_21_4.actions.NativePlacementAction;
 import net.minecraft.client.MinecraftClient;
 import net.minecraft.client.network.ClientPlayerEntity;
+import net.minecraft.client.world.ClientWorld;
+import net.minecraft.network.packet.c2s.play.ClientStatusC2SPacket;
 import net.minecraft.block.AbstractRailBlock;
 import net.minecraft.block.BedBlock;
 import net.minecraft.block.DoorBlock;
 import net.minecraft.block.FallingBlock;
 import net.minecraft.block.FluidBlock;
+import net.minecraft.block.LeavesBlock;
 import net.minecraft.block.ObserverBlock;
 import net.minecraft.block.PaleMossCarpetBlock;
 import net.minecraft.block.PitcherCropBlock;
+import net.minecraft.block.ShulkerBoxBlock;
 import net.minecraft.block.TallPlantBlock;
 import net.minecraft.block.enums.BedPart;
 import net.minecraft.block.enums.DoubleBlockHalf;
@@ -33,6 +38,8 @@ import net.minecraft.block.enums.WallShape;
 import net.minecraft.component.DataComponentTypes;
 import net.minecraft.entity.player.PlayerAbilities;
 import net.minecraft.item.ItemStack;
+import net.minecraft.item.Items;
+import net.minecraft.state.property.Properties;
 import net.minecraft.block.BlockState;
 import net.minecraft.block.ChestBlock;
 import net.minecraft.item.BlockItem;
@@ -76,8 +83,12 @@ public class Printer {
     // One BlockItem click may publish several cells. Each cell's world update arrives independently.
     private static final Map<BlockPos, BlockChange> pendingBlockChanges = new HashMap<>();
     private static int acknowledgedSequence = -1;
+    private static ClientStatusC2SPacket placementFence;
+    private static SchematicBlockState heldToggleCheck;
+    private static int heldToggleReadyUntil;
+    private static final FramePrinter frames = new FramePrinter();
     private static final Map<Integer, SlotStock> pendingStock = new HashMap<>();
-    private static Object predictionWorld;
+    private static ClientWorld predictionWorld;
     private static final PlacementRateLimiter placementRate = new PlacementRateLimiter();
     int delayCounter = 0;
     @Nullable
@@ -88,6 +99,9 @@ public class Printer {
         pendingPlacements.clear();
         pendingBlockChanges.clear();
         acknowledgedSequence = -1;
+        placementFence = null;
+        heldToggleCheck = null;
+        frames.reset();
         resetStock();
         blockPosTimeout.clear();
         placementRate.reset();
@@ -185,10 +199,20 @@ public class Printer {
         boolean nativeEnabled = PrinterConfig.PRINTER_NATIVE_MOVING.getBooleanValue()
                 || PrinterConfig.PRINTER_NATIVE_OMNI.getBooleanValue();
         if (nativeEnabled && (!moving || PrinterConfig.PRINTER_NATIVE_MOVING.getBooleanValue())) {
+            // A confirmed leaf may be in the last part of the jump where it can be
+            // filled. Use that window before placing the next leaf, without a refill.
+            if (placementBudget && moving && player.isSprinting() && (!player.isOnGround() || player.input.playerInput.jump())
+                    && PrinterConfig.WATERLOGGING.getBooleanValue() && planJumpWater(worldSchematic, positions)) return true;
             if (planNativePlacements(worldSchematic, positions, moving, placementBudget)) return true;
         }
         if (!placementBudget) return false;
         if (moving && nativeEnabled && !PrinterConfig.PRINTER_NATIVE_MOVING.getBooleanValue()) return false;
+        Action frame = frames.plan(mc, worldSchematic, getEffectivePrintingRange());
+        if (frame != null) {
+            actionHandler.clearLookAction();
+            nativeActions.add(frame);
+            return true;
+        }
         List<Action> batchedActions = new ArrayList<>();
         AirplaceBatchKey batchKey = null;
         int batchedChains = 0;
@@ -198,7 +222,15 @@ public class Printer {
         List<ItemStack> readyGuideMaterials = new ArrayList<>();
 
         long guideDeadline = System.nanoTime() + 3_000_000L;
+        // Even at rest, aim and use on the normal player tick, after vanilla publishes the view.
+        boolean nativeWater = !moving && PrinterConfig.PRINTER_NATIVE_MOVING.getBooleanValue()
+                && (PrinterConfig.PRINTER_GRIM_ROTATION.getBooleanValue() || !player.isOnGround()
+                || player.input.playerInput.jump() || mc.options.jumpKey.isPressed());
         int guideStart = positions.isEmpty() ? 0 : Math.floorMod(guideCursor, positions.size());
+        if (heldToggleCheck != null && heldToggleReadyUntil >= player.age) {
+            int checked = positions.indexOf(heldToggleCheck.blockPos);
+            if (checked >= 0) guideStart = checked;
+        }
         findBlock:
         for (int index = 0; index < positions.size(); index++) {
             if (index > 0 && System.nanoTime() >= guideDeadline) break;
@@ -207,7 +239,7 @@ public class Printer {
             SchematicBlockState state = new SchematicBlockState(player.getWorld(), worldSchematic, position);
             if (state.targetState.equals(state.currentState) || state.targetState.isAir()) continue;
             if (hasPendingPlacement(position)) continue;
-            if (moving && nativeEnabled) {
+            if ((moving && nativeEnabled) || (nativeWater && WaterLogGuide.needsWater(state.currentState, state.targetState))) {
                 ItemStack material = MovingPrinterAction.requiredMaterial(state, player);
                 if (material == null) continue;
                 if (!inventoryManager.hasReadyHotbarMaterial(material)) {
@@ -308,6 +340,24 @@ public class Printer {
         return false;
     }
 
+    private boolean planJumpWater(WorldSchematic schematic, List<BlockPos> positions) {
+        long deadline = System.nanoTime() + 2_000_000L;
+        for (BlockPos pos : positions) {
+            if (!(schematic.getBlockState(pos).getBlock() instanceof LeavesBlock)) continue;
+            if (System.nanoTime() >= deadline) break;
+            var state = new SchematicBlockState(player.getWorld(), schematic, pos);
+            if (!WaterLogGuide.needsWater(state.currentState, state.targetState)) continue;
+            ItemStack material = MovingPrinterAction.requiredMaterial(state, player);
+            if (material == null || !inventoryManager.hasReadyHotbarMaterial(material)) continue;
+            MovingPrinterAction action = MovingPrinterAction.prepare(state, player, getEffectivePrintingRange());
+            if (action == null) continue;
+            actionHandler.clearLookAction();
+            nativeActions.add(action);
+            return true;
+        }
+        return false;
+    }
+
     private boolean planNativePlacements(WorldSchematic schematic, List<BlockPos> positions, boolean moving, boolean placementBudget) {
         Set<BlockPos> occupied = Set.copyOf(getBlocksPlayerOccupied());
         List<BlockPos> candidates = positions.stream().filter(pos -> isNativePlacementCandidate(
@@ -321,8 +371,10 @@ public class Printer {
         for (int offset = 0; offset < attempts; offset++) {
             BlockPos pos = candidates.get((start + offset) % candidates.size());
             BlockState target = LogStrippingGuide.placementTarget(player, schematic.getBlockState(pos));
-            ItemStack stack = MaterialCache.getInstance().getRequiredBuildItemForState(
-                    PlacementStages.initialTarget(target), schematic, pos);
+            BlockState initial = PlacementStages.initialTarget(target);
+            ItemStack stack = initial.getBlock() instanceof ShulkerBoxBlock
+                    ? inventoryManager.resolveShulkerPlacementMaterial(initial)
+                    : MaterialCache.getInstance().getRequiredBuildItemForState(initial, schematic, pos);
             if (stack.isEmpty()) continue;
             if (inventoryManager.hasReadyNativeMaterial(stack)) {
                 ready.add(new NativeTarget(pos, target, stack, offset));
@@ -355,7 +407,7 @@ public class Printer {
             if (target.state().getBlock() instanceof ChestBlock) {
                 for (Direction side : Direction.Type.HORIZONTAL) chestNeighbors.add(target.pos().offset(side));
             }
-            if (nativeActions.size() >= PrinterConfig.NATIVE_BURST.getIntegerValue()) break;
+            if (solution.aimedSupport() || nativeActions.size() >= PrinterConfig.NATIVE_BURST.getIntegerValue()) break;
         }
 
         scanCursor = start + (lastExamined >= 0 ? lastExamined + 1 : attempts);
@@ -395,6 +447,18 @@ public class Printer {
         if (!PrinterConfig.PRINTER_GRIM_ROTATION.getBooleanValue()) {
             return allowAir ? NativePlacementSolver.solveAnyRotation(target.pos(), desired, target.stack(), reach) : null;
         }
+        if (moving && player.isSprinting() && desired.getBlock() instanceof LeavesBlock
+                && desired.get(Properties.WATERLOGGED) && PrinterConfig.WATERLOGGING.getBooleanValue()
+                && NativePlacementSolver.hasClickableSupport(target.pos())) {
+            if (batch == null) {
+                var aimed = NativePlacementSolver.solveSprintingLeaf(target.pos(), desired, target.stack(), reach);
+                if (aimed != null) return aimed;
+            }
+            if (allowAir && (!player.isOnGround() || player.input.playerInput.jump())) {
+                return NativePlacementSolver.solveJumpingLeaf(target.pos(), desired, target.stack(), reach);
+            }
+            return null;
+        }
         if (batch != null) {
             return NativePlacementSolver.solveMovingAtRotation(target.pos(), desired, target.stack(), reach, allowAir,
                     player.isSprinting(), batch.yaw(), batch.pitch());
@@ -404,6 +468,10 @@ public class Printer {
     }
 
     private boolean prepareNativeRotation(NativePlacementSolver.Solution solution) {
+        if (solution.aimedSupport()) {
+            MovementHandler.planWaterTurn(player, solution.yaw(), solution.pitch());
+            return true;
+        }
         return solution.anyRotation() || (PrinterConfig.PRINTER_GRIM_ROTATION.getBooleanValue()
                 && MovementHandler.requestRotation(solution.yaw(), solution.pitch()));
     }
@@ -613,19 +681,52 @@ public class Printer {
 
     /** Track an attempt without inserting an unconfirmed block into the world. */
     public static void trackPlacement(BlockPos pos, BlockState desired, ItemStack stack, int sequence) {
+        trackPlacement(pos, desired, stack, sequence, -1, false);
+    }
+
+    public static void trackNativeUseOn(BlockPos pos, BlockState desired, ItemStack stack, int sequence, BlockHitResult wire) {
+        BlockPos clicked = wire.getBlockPos();
+        boolean direct = pos.equals(clicked) || pos.equals(clicked.offset(wire.getSide()));
+        trackPlacement(pos, desired, stack, sequence, -1, direct);
+    }
+
+    public static void trackWaterlogging(BlockPos pos, BlockState desired, ItemStack beforeUse, int slot, int sequence) {
+        // Vanilla can already have exchanged this bucket locally when interactItem returns.
+        trackPlacement(pos, desired, beforeUse, sequence, slot, false);
+    }
+
+    private static void trackPlacement(BlockPos pos, BlockState desired, ItemStack stack, int sequence, int bucketSlot,
+                                       boolean directUseOn) {
         MinecraftClient client = MinecraftClient.getInstance();
         int latency = 0;
         if (client.getNetworkHandler() != null && client.player != null) {
             var entry = client.getNetworkHandler().getPlayerListEntry(client.player.getUuid());
             if (entry != null) latency = entry.getLatency();
         }
-        // ACK only acknowledges processing, not success. Wait for block state
-        // packets, with a bounded retry if no authoritative state arrives.
+        // The timer requests inventory reconciliation. A missing reply must not turn a
+        // second click on the same position into a click on an already placed block.
         int waitTicks = MathHelper.clamp((latency * 2 + 750) / 50, 15, 60);
-        PendingPlacement pending = new PendingPlacement(desired, stack.copyWithCount(1), sequence, waitTicks);
-        pendingPlacements.put(pos.toImmutable(), pending);
-        if (sequence >= 0 && stack.getItem() instanceof BlockItem) {
-            pendingBlockChanges.put(pos.toImmutable(), new BlockChange(desired, sequence, waitTicks, false));
+        pos = pos.toImmutable();
+        PendingPlacement pending = new PendingPlacement(pos, desired, stack.copyWithCount(1), sequence, waitTicks);
+        pendingPlacements.put(pos, pending);
+        if (bucketSlot >= 0) {
+            BlockChange bucket = new BlockChange(desired, sequence, waitTicks, false);
+            bucket.waterlogging = pending;
+            bucket.bucketEye = client.player.getEyePos();
+            bucket.acknowledgedAtUse = acknowledgedSequence;
+            bucket.creativeWaterlogging = client.player != null && client.player.getAbilities().creativeMode;
+            pendingBlockChanges.put(pos, bucket);
+        } else if (sequence >= 0 && (stack.getItem() instanceof BlockItem || directUseOn && stack.isEmpty())) {
+            // A direct toggle spends no item, but still needs a server update and ACK.
+            // A timer alone cannot distinguish a dropped use from a delayed successful one.
+            // Repeating a lever or trapdoor click reverses a successful toggle.
+            // Allow two seconds for a missing state even if other replies get through.
+            // An explicit publication and ACK still settle without waiting for this timer.
+            int publicationWait = stack.isEmpty() ? Math.max(40, waitTicks) : waitTicks;
+            BlockChange primary = new BlockChange(desired, sequence, publicationWait, false);
+            primary.directUseOn = directUseOn;
+            primary.initialPlacement = client.world.getBlockState(pos).isReplaceable();
+            pendingBlockChanges.put(pos.toImmutable(), primary);
             if (desired.getBlock() instanceof BedBlock && desired.get(BedBlock.PART) == BedPart.FOOT) {
                 pendingBlockChanges.put(pos.offset(desired.get(BedBlock.FACING)),
                         new BlockChange(desired.with(BedBlock.PART, BedPart.HEAD), sequence, waitTicks, true));
@@ -638,10 +739,10 @@ public class Printer {
                 pendingBlockChanges.put(pos.up(), new BlockChange(null, sequence, waitTicks, true));
             }
         }
-        if (sequence >= 0 && stack.getItem() instanceof net.minecraft.item.BlockItem && client.player != null
+        if ((bucketSlot >= 0 || sequence >= 0 && stack.getItem() instanceof BlockItem) && client.player != null
                 && !client.player.getAbilities().creativeMode) {
-            int slot = client.player.getInventory().selectedSlot;
-            ItemStack held = client.player.getInventory().getStack(slot);
+            int slot = bucketSlot >= 0 ? bucketSlot : client.player.getInventory().selectedSlot;
+            ItemStack held = bucketSlot >= 0 ? stack : client.player.getInventory().getStack(slot);
             if (ItemStack.areItemsAndComponentsEqual(held, stack)) {
                 SlotStock stock = pendingStock.computeIfAbsent(slot, ignored -> new SlotStock(held));
                 pending.stockSlot = slot;
@@ -654,11 +755,28 @@ public class Printer {
     public static boolean hasPendingPlacement(BlockPos pos) {
         BlockChange change = pendingBlockChanges.get(pos);
         return pendingPlacements.containsKey(pos)
-                || (change != null && change.companion && !change.matched && change.ticks > 0);
+                || (change != null && (!change.companion || (!change.matched && change.ticks > 0)));
+    }
+
+    /** With no new server response, a moving client may be several cells ahead of the server.
+     * A fresh cumulative ACK permits another aim, but does not settle the previous bucket. */
+    public static boolean waitingForBucketProgress(Vec3d eye) {
+        for (BlockChange change : pendingBlockChanges.values()) {
+            if (change.bucketEye != null && change.acknowledgedAtUse == acknowledgedSequence
+                    && !change.bucketEye.equals(eye)) return true;
+        }
+        return false;
     }
 
     private static boolean mayChange(BlockPos pos) {
         return pendingBlockChanges.containsKey(pos) || pendingPlacements.containsKey(pos);
+    }
+
+    /** A sent placement can already obstruct the server's bucket ray while this world still shows air. */
+    public static boolean hasPendingBlockOnRay(Vec3d eye, Vec3d hit) {
+        if (pendingBlockChanges.isEmpty()) return false;
+        return BlockView.raycast(eye, hit, pendingBlockChanges,
+                (changes, pos) -> changes.containsKey(pos) ? Boolean.TRUE : null, changes -> false);
     }
 
     /** Called with the revalidated wire hit immediately before spending a placement packet. */
@@ -687,7 +805,67 @@ public class Printer {
 
     public static void acknowledgeBlockActions(int sequence) {
         acknowledgedSequence = Math.max(acknowledgedSequence, sequence);
-        pendingBlockChanges.values().removeIf(change -> change.sequence <= acknowledgedSequence && (change.matched || change.ticks <= 0));
+        pendingBlockChanges.values().removeIf(change -> change.waterlogging != null
+                ? finishWaterlogging(change, false)
+                : change.sequence <= acknowledgedSequence && (change.matched || (change.companion && change.ticks <= 0)));
+    }
+
+    public static boolean tracksPlacementWorld(ClientWorld world) {
+        return world != null && world == predictionWorld && world == MinecraftClient.getInstance().world;
+    }
+
+    /** Only an applied full chunk packet can republish a whole chunk (including its air). */
+    public static void confirmPlacementChunk(int chunkX, int chunkZ, BlockView chunk) {
+        if (pendingBlockChanges.isEmpty()) return;
+        for (BlockPos pos : List.copyOf(pendingBlockChanges.keySet())) {
+            if ((pos.getX() >> 4) == chunkX && (pos.getZ() >> 4) == chunkZ) {
+                confirmNativePlacement(pos, chunk.getBlockState(pos));
+            }
+        }
+    }
+
+    /** Drain earlier server updates before using a held item on a potentially stale switch. */
+    public static boolean readyForHeldToggle(SchematicBlockState state) {
+        MinecraftClient client = MinecraftClient.getInstance();
+        if (!tracksPlacementWorld(client.world) || client.getNetworkHandler() == null) return false;
+        if (heldToggleCheck != null && heldToggleReadyUntil >= client.player.age
+                && heldToggleCheck.blockPos.equals(state.blockPos) && heldToggleCheck.schematic == state.schematic
+                && heldToggleCheck.currentState == state.currentState && heldToggleCheck.targetState == state.targetState) {
+            heldToggleCheck = null;
+            return true;
+        }
+        if (placementFence == null) {
+            heldToggleCheck = state;
+            heldToggleReadyUntil = -1;
+            placementFence = InventoryFenceOrder.get(client.getNetworkHandler()).expectPlacement();
+            client.getNetworkHandler().sendPacket(placementFence);
+        }
+        return false;
+    }
+
+    static void onPlacementFence(ClientStatusC2SPacket reply) {
+        if (reply != placementFence || !tracksPlacementWorld(predictionWorld)) return;
+        placementFence = null;
+        if (heldToggleCheck != null && heldToggleReadyUntil < 0) {
+            // Only the next scan may use this reply. The send path rechecks state and input.
+            heldToggleReadyUntil = MinecraftClient.getInstance().player.age + PrinterConfig.TICK_DELAY.getIntegerValue() + 1;
+        }
+        frames.onFence(reply);
+        // Folia 1.21.4 sends both the clicked block and its face neighbor before a handled
+        // UseOn returns. Its player's subsequent REQUEST_STATS runs on the same entity queue.
+        // A covered attempt with no publication before this reply did not reach that path.
+        for (var pos : List.copyOf(pendingBlockChanges.keySet())) {
+            BlockChange change = pendingBlockChanges.get(pos);
+            if (change.fence != reply) continue;
+            if (change.creativeWaterlogging) {
+                // This reply proves ordering only. Creative retries still recheck the live target.
+                change.creativeUseHandled = true;
+                continue;
+            }
+            pendingBlockChanges.remove(pos);
+            if (change.published != null) confirmNativePlacement(pos, change.published);
+            else pendingPlacements.remove(pos); // Stock settles independently against server inventory.
+        }
     }
 
     private static final class BlockChange {
@@ -696,6 +874,15 @@ public class Printer {
         final boolean companion;
         int ticks;
         boolean matched;
+        boolean initialPlacement;
+        boolean directUseOn;
+        @Nullable PendingPlacement waterlogging;
+        @Nullable Vec3d bucketEye;
+        int acknowledgedAtUse;
+        boolean creativeWaterlogging;
+        boolean creativeUseHandled;
+        @Nullable ClientStatusC2SPacket fence;
+        @Nullable BlockState published;
 
         BlockChange(@Nullable BlockState predicted, int sequence, int ticks, boolean companion) {
             this.predicted = predicted;
@@ -703,9 +890,15 @@ public class Printer {
             this.ticks = ticks;
             this.companion = companion;
         }
+
+        boolean needsFence() {
+            if (creativeWaterlogging) return ticks == 0 && sequence > acknowledgedSequence && !creativeUseHandled;
+            return waterlogging == null && !companion && (sequence <= acknowledgedSequence && published != null || directUseOn && ticks == 0);
+        }
     }
 
     public static int pendingSlotCount(int slot, ItemStack held) {
+        if (frames.reserves(slot)) return Integer.MAX_VALUE;
         SlotStock stock = pendingStock.get(slot);
         if (stock == null) return 0;
         // Until an authority publishes a replacement, a local edit cannot turn an outstanding use into credit.
@@ -718,6 +911,7 @@ public class Printer {
 
     /** Reconcile uses against the inventory stream independently of world block publications. */
     public static void observeHotbarContent(int slot, ItemStack content) {
+        frames.observeHotbarContent(slot, content);
         SlotStock stock = pendingStock.get(slot);
         if (stock == null) return;
         int count = ItemStack.areItemsAndComponentsEqual(stock.item, content) ? content.getCount() : 0;
@@ -741,15 +935,61 @@ public class Printer {
     /** The manager kept this slot reserved from the ordered refresh request through its response. */
     public static void reconcileHotbarSlot(int slot, ItemStack actual) {
         var player = MinecraftClient.getInstance().player;
-        if (player != null && ItemStack.areEqual(actual, player.getInventory().getStack(slot))) pendingStock.remove(slot);
+        if (player == null || !ItemStack.areEqual(actual, player.getInventory().getStack(slot))) return;
+        SlotStock stock = pendingStock.remove(slot);
+        if (stock == null || !actual.isOf(Items.WATER_BUCKET) || !ItemStack.areItemsAndComponentsEqual(stock.item, actual)) return;
+        for (PendingPlacement use : stock.uses) {
+            BlockChange change = pendingBlockChanges.get(use.pos);
+            if (change == null || change.waterlogging != use || use.stockPublished) continue;
+            use.bucketReturned = true;
+            if (finishWaterlogging(change, false)) pendingBlockChanges.remove(use.pos);
+        }
+    }
+
+    private static boolean finishWaterlogging(BlockChange change, boolean newPublication) {
+        PendingPlacement use = change.waterlogging;
+        BlockState state = change.published;
+        if (change.sequence > acknowledgedSequence && !use.bucketReturned) return false;
+        boolean sameBlock = state != null && state.isOf(use.desired.getBlock());
+        boolean filled = sameBlock && state.getOrEmpty(Properties.WATERLOGGED).orElse(false);
+        // If the clicked block disappeared while the bucket was in flight, normal placement
+        // must be able to rebuild it. Its own solver rechecks the current support and target.
+        var world = MinecraftClient.getInstance().world;
+        boolean replaced = state != null && !sameBlock && world != null && state.equals(world.getBlockState(use.pos));
+        // An ACK cannot make an older dry publication current. A fresh target publication
+        // received after the ACK can show that another player has since drained the block.
+        // Folia can also reject without a target update, returning the unspent survival bucket.
+        if (!filled && !use.bucketReturned && !(newPublication && sameBlock) && !replaced) return false;
+        pendingPlacements.remove(use.pos);
+        finishStock(use);
+        if (PrinterConfig.PRINTER_DEBUG_LOG.getBooleanValue()) {
+            logger.info("Waterlogging {} at {} (sequence {})", filled ? "confirmed" : "rejected", use.pos, change.sequence);
+        }
+        return true;
     }
 
     /** Invoked on the client thread after vanilla applies a block update. */
     public static void confirmNativePlacement(BlockPos pos, BlockState actual) {
         BlockChange change = pendingBlockChanges.get(pos);
         if (change != null) {
+            change.published = actual;
+            if (change.waterlogging != null) {
+                if (finishWaterlogging(change, true)) pendingBlockChanges.remove(pos);
+                return;
+            }
+            change.matched = actual.equals(change.predicted)
+                    || (change.initialPlacement && NativePlacementSolver.statesMatch(change.predicted, actual));
+            // A confirmed leaf is ready for a different interaction. Waiting out the placement
+            // retry timer can take a sprinting player past the last usable bucket angle.
+            if (change.initialPlacement && change.matched && actual.getBlock() instanceof LeavesBlock
+                    && !actual.get(Properties.WATERLOGGED) && PrinterConfig.WATERLOGGING.getBooleanValue()) {
+                WorldSchematic schematic = SchematicWorldHandler.getSchematicWorld();
+                if (schematic != null && WaterLogGuide.needsWater(actual, schematic.getBlockState(pos))) {
+                    blockPosTimeout.removeIf(entry -> entry.pos.equals(pos));
+                }
+            }
             if (change.sequence <= acknowledgedSequence) pendingBlockChanges.remove(pos);
-            else change.matched = actual.equals(change.predicted);
+            else if (!change.companion && !change.matched) return;
         }
         PendingPlacement pending = pendingPlacements.get(pos);
         if (pending != null && pending.stack.isEmpty() && actual.isOf(pending.desired.getBlock())) {
@@ -757,22 +997,18 @@ public class Printer {
             if (property != null && !actual.get(property).equals(pending.desired.get(property))) return;
         }
         pendingPlacements.remove(pos);
-        if (pending != null && pending.stockSlot >= 0) {
-            pending.blockPublished = true;
-            SlotStock stock = pendingStock.get(pending.stockSlot);
-            if (stock != null) settleStock(pending.stockSlot, stock);
-        }
+        if (pending != null) finishStock(pending);
         if (pending != null && PrinterConfig.PRINTER_DEBUG_LOG.getBooleanValue()) {
-            if (pending.stack.isOf(net.minecraft.item.Items.WATER_BUCKET)) {
-                boolean filled = actual.isOf(pending.desired.getBlock())
-                        && actual.get(net.minecraft.state.property.Properties.WATERLOGGED);
-                logger.info("Waterlogging {} at {}", filled ? "confirmed" : "rejected", pos);
-                return;
-            }
             logger.info("Native placement {} at {} (sequence {})",
                     NativePlacementSolver.statesMatch(pending.desired, actual) ? "confirmed" : "rejected",
                     pos, pending.sequence);
         }
+    }
+
+    private static void finishStock(PendingPlacement pending) {
+        pending.blockPublished = true;
+        SlotStock stock = pendingStock.get(pending.stockSlot);
+        if (stock != null) settleStock(pending.stockSlot, stock);
     }
 
     private static void tickPendingPlacements() {
@@ -781,17 +1017,37 @@ public class Printer {
             pendingPlacements.clear();
             pendingBlockChanges.clear();
             acknowledgedSequence = -1;
+            placementFence = null;
+            heldToggleCheck = null;
+            frames.reset();
             resetStock();
             blockPosTimeout.clear();
             placementRate.reset();
             inventoryManager.onPrinterContextChanged();
             predictionWorld = client.world;
         }
-        pendingPlacements.entrySet().removeIf(entry -> --entry.getValue().ticks <= 0);
+        pendingPlacements.entrySet().removeIf(entry -> !pendingBlockChanges.containsKey(entry.getKey()) && --entry.getValue().ticks <= 0);
         pendingBlockChanges.values().removeIf(change -> {
             if (change.ticks > 0) change.ticks--;
-            return change.ticks == 0 && change.sequence <= acknowledgedSequence;
+            // A canceled creative bucket can return only unchanged inventory and an ACK.
+            // Retry only while it still costs no material, after that use and its wait are over.
+            if (change.creativeWaterlogging && change.ticks == 0 && (change.sequence <= acknowledgedSequence || change.creativeUseHandled)
+                    && client.player != null && client.player.getAbilities().creativeMode) {
+                pendingPlacements.remove(change.waterlogging.pos, change.waterlogging);
+                return true;
+            }
+            return change.companion && change.ticks == 0 && change.sequence <= acknowledgedSequence;
         });
+        frames.tick(client.world);
+        if (placementFence == null && client.getNetworkHandler() != null
+                && (frames.needsFence() || pendingBlockChanges.values().stream().anyMatch(BlockChange::needsFence))) {
+            placementFence = InventoryFenceOrder.get(client.getNetworkHandler()).expectPlacement();
+            frames.attachFence(placementFence);
+            for (BlockChange change : pendingBlockChanges.values()) {
+                if (change.needsFence()) change.fence = placementFence;
+            }
+            client.getNetworkHandler().sendPacket(placementFence);
+        }
         if (client.player != null) {
             for (var entry : pendingStock.entrySet()) {
                 if (entry.getValue().uses.stream().anyMatch(use -> client.player.age - use.stockCheckTick >= 0)) {
@@ -804,12 +1060,14 @@ public class Printer {
 
     public void onServerCorrection() {
         nativeActions.clear();
+        heldToggleCheck = null;
         actionHandler.clear();
         MovementHandler.clearRotation();
         correctionCooldown = 5;
     }
 
     private static final class PendingPlacement {
+        private final BlockPos pos;
         private final BlockState desired;
         private final ItemStack stack;
         private final int sequence;
@@ -818,8 +1076,10 @@ public class Printer {
         private int stockCheckTick;
         private boolean blockPublished;
         private boolean stockPublished;
+        private boolean bucketReturned;
 
-        private PendingPlacement(BlockState desired, ItemStack stack, int sequence, int ticks) {
+        private PendingPlacement(BlockPos pos, BlockState desired, ItemStack stack, int sequence, int ticks) {
+            this.pos = pos;
             this.desired = desired;
             this.stack = stack;
             this.sequence = sequence;

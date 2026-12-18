@@ -33,6 +33,7 @@ public final class MovingStateRegressionChecks {
             checkGateRevalidation(f);
             checkUserInputAndInventory(f);
             checkHeldToggles(f);
+            checkUnpublishedToggles(f);
             checkDoorHalves(f);
             checkSchedulingPriority(f);
         }
@@ -216,6 +217,42 @@ public final class MovingStateRegressionChecks {
                 check(!Printer.hasPendingPlacement(pos), "Confirmed toggle remained pending");
                 // Deliver the recovery probe after the delayed block and ACK, in wire order.
                 Printer.inventoryManager.onInventoryReadbackBarrier(f.network);
+            }
+        }
+    }
+
+    private static void checkUnpublishedToggles(StateInteractionTestFixture f) throws Exception {
+        BlockPos pos = StateInteractionTestFixture.TARGET;
+        for (Block block : new Block[]{Blocks.LEVER, Blocks.OAK_TRAPDOOR}) {
+            for (boolean delayed : new boolean[]{true, false}) {
+                f.reset();
+                BlockState before = block.getDefaultState();
+                BlockState desired = before.cycle(block instanceof LeverBlock ? LeverBlock.POWERED : Properties.OPEN);
+                f.target(before, desired);
+                f.world.blocks.put(pos.down(), Blocks.STONE.getDefaultState());
+                var action = MovingPrinterAction.prepare(f.state(pos), f.player, 4.5);
+                check(action != null && action.send(f.client, f.player), "Missing toggle attempt");
+                Printer.acknowledgeBlockActions(f.network.blockPackets.getFirst().getSequence());
+                // Model a proxy holding only the block update, while allowing all other
+                // replies through. A second click would reverse a successful toggle.
+                int replies = 0;
+                for (int tick = 0; tick < (delayed ? 33 : 65) && Printer.hasPendingPlacement(pos); tick++) {
+                    f.player.age++;
+                    f.printer.onGameTick();
+                    long requests = f.network.packets.stream().filter(ClientStatusC2SPacket.class::isInstance).count();
+                    if (requests > replies) {
+                        Printer.inventoryManager.onInventoryReadbackBarrier(f.network);
+                        replies++;
+                    }
+                }
+                if (delayed) {
+                    check(Printer.hasPendingPlacement(pos), "A late toggle update allowed a duplicate click");
+                    f.world.blocks.put(pos, desired);
+                    Printer.confirmNativePlacement(pos, desired);
+                } else {
+                    check(replies == 1, "A silent toggle should request one ordered recheck");
+                }
+                check(!Printer.hasPendingPlacement(pos), "A completed or silently skipped toggle remained reserved");
             }
         }
     }

@@ -44,6 +44,7 @@ public final class NativeRegressionChecks {
             int movingChecks = MovingStateRegressionChecks.run();
             int sneakChecks = LegacySneakRegressionChecks.run();
             InventorySchedulingChecks.run();
+            FramePlacementChecks.run();
             System.out.println("Focused state interaction checks passed: " + movingChecks
                     + " moving-state assertions; " + sneakChecks + " legacy-sneak assertions; "
                     + interactionChecks + " existing interaction assertions.");
@@ -63,6 +64,7 @@ public final class NativeRegressionChecks {
         int solverChecks = NativePlacementSolverChecks.run();
         int interactionChecks = InteractionRegressionChecks.run();
         InventorySchedulingChecks.run();
+        FramePlacementChecks.run();
         SignWriteChecks.run();
         int schematicChecks = SchematicConversionRegressionChecks.run();
         int movingChecks = MovingStateRegressionChecks.run();
