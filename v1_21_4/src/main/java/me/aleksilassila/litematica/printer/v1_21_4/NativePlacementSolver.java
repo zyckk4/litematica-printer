@@ -21,6 +21,7 @@ import net.minecraft.util.Hand;
 import net.minecraft.util.hit.BlockHitResult;
 import net.minecraft.util.hit.HitResult;
 import net.minecraft.util.math.BlockPos;
+import net.minecraft.util.math.Box;
 import net.minecraft.util.math.Direction;
 import net.minecraft.util.math.MathHelper;
 import net.minecraft.util.math.Vec3d;
@@ -42,6 +43,7 @@ public final class NativePlacementSolver {
     private static final float[] LOOK_DOWN = {90.0F};
     private static final float[] LOOK_HORIZONTAL = {0.0F};
     private static final int[] MOVING_STEPS = {0, 1, -1, 2, -2, 3, -3, 4};
+    private static final double[] SUPPORT_HEIGHTS = {0.98, 0.5, 0.02};
     private static final float[][] OMNI_ROTATIONS = createOmniRotations();
     // Hints only: every hit still runs BlockItem placement against the current
     // world. Never cache a successful block state across positions/worlds.
@@ -179,6 +181,60 @@ public final class NativePlacementSolver {
         return remember(desired, solveRotations(target, desired, stack, hits, rotations));
     }
 
+    /** Aim through the empty cell at the first visible support without interrupting sprint. */
+    static Solution solveSprintingLeaf(BlockPos target, BlockState desired, ItemStack stack, double reach) {
+        if (!canSolve(target, stack)) return null;
+        ClientPlayerEntity player = MinecraftClient.getInstance().player;
+        reach = effectiveReach(reach);
+        // Project only for planning. The actual click is raycast again after vanilla movement.
+        Vec3d motion = player.getVelocity();
+        if (player.isOnGround()) {
+            // Ground velocity already includes travelMidAir's drag. Recover the preceding
+            // stride so that a newly visible support need not wait one more sprint tick.
+            Block floor = player.getWorld().getBlockState(player.getVelocityAffectingPos()).getBlock();
+            double drag = 0.91F * floor.getSlipperiness();
+            if (drag > 0) motion = motion.multiply(1 / drag, 0, 1 / drag);
+        }
+        Vec3d eye = player.getEyePos().add(motion);
+        Box cell = new Box(target);
+        Vec3d start = new Vec3d(eye.x, target.getY() + 0.5, eye.z);
+        for (int step : MOVING_STEPS) {
+            float yaw = player.getYaw() + step * 45.0F;
+            if (!MovementHandler.canTurnForWater(player, yaw)) continue;
+            Vec3d end = start.add(player.getRotationVector(0, yaw).multiply(reach + 2));
+            Vec3d exit = cell.raycast(end, start).orElse(null);
+            if (exit == null) continue;
+            double distance = exit.distanceTo(start);
+            for (double height : SUPPORT_HEIGHTS) {
+                float pitch = (float) Math.toDegrees(Math.atan2(eye.y - target.getY() - height, distance));
+                Solution result = aimAtSupport(target, desired, stack, reach, eye, yaw, pitch, step);
+                if (result != null) return result;
+            }
+            // If there is no wall behind the cell, try the floor just inside its far edge.
+            if (eye.y > target.getY() && distance > 0.05) {
+                float pitch = (float) Math.toDegrees(Math.atan2(eye.y - target.getY(), distance - 0.05));
+                Solution result = aimAtSupport(target, desired, stack, reach, eye, yaw, pitch, step);
+                if (result != null) return result;
+            }
+        }
+        return null;
+    }
+
+    private static Solution aimAtSupport(BlockPos target, BlockState desired, ItemStack stack, double reach,
+                                         Vec3d eye, float yaw, float pitch, int step) {
+        MinecraftClient mc = MinecraftClient.getInstance();
+        Vec3d end = eye.add(mc.player.getRotationVector(pitch, yaw).multiply(reach));
+        BlockHitResult hit = mc.world.raycast(new RaycastContext(eye, end,
+                RaycastContext.ShapeType.OUTLINE, RaycastContext.FluidHandling.NONE, mc.player));
+        if (hit.getType() != HitResult.Type.BLOCK || !hit.getBlockPos().offset(hit.getSide()).equals(target)) return null;
+        BlockState support = mc.world.getBlockState(hit.getBlockPos());
+        if (support.isReplaceable() || !canClick(support) || !validHit(target, eye, hit, reach)
+                || Printer.hasPendingBlockOnRay(eye, hit.getPos())) return null;
+        BlockState predicted = simulate(target, stack, hit, yaw, pitch);
+        if (!matchesNextPlacement(mc.world, target, desired, predicted)) return null;
+        return new Solution(hit, predicted, yaw, pitch, step, false, false, true);
+    }
+
     /** Reuses one already selected server rotation for the rest of a batch. */
     public static Solution solveMovingAtRotation(BlockPos target, BlockState desired, ItemStack stack,
                                                  double reach, boolean allowAir, boolean sprinting,
@@ -304,6 +360,10 @@ public final class NativePlacementSolver {
                                        double reach, float yaw, float pitch) {
         if (solution == null || !canSolve(target, stack)) return null;
         MinecraftClient mc = MinecraftClient.getInstance();
+        if (solution.aimedSupport()) {
+            return aimAtSupport(target, desired, stack, effectiveReach(reach), mc.player.getEyePos(),
+                    yaw, pitch, solution.yawStep());
+        }
         BlockHitResult hit = solution.hit();
         if (canClick(mc.world.getBlockState(hit.getBlockPos()))
                 && validHit(target, mc.player.getEyePos(), hit, effectiveReach(reach))) {
@@ -405,7 +465,10 @@ public final class NativePlacementSolver {
         // server, where a preceding packet may already have added another support.
         Direction mountFace = targetState.isReplaceable() ? NativeAttachment.preferredFace(desired) : null;
         if (mountFace != null) addSupport(result, target, eye, mountFace.getOpposite(), reach);
-        if (allowAir && targetState.isReplaceable()) {
+        // The leaf must exist before the bucket can fill it. Prefer a real support when
+        // available so a rejected click on empty space cannot starve this second stage.
+        boolean wetLeaves = desired.getBlock() instanceof LeavesBlock && desired.get(Properties.WATERLOGGED);
+        if (allowAir && targetState.isReplaceable() && !wetLeaves) {
             for (Direction face : Direction.values()) addFace(result, target, eye, target, face, true, reach);
         } else if ((allowSupports || canCompleteSlab(targetState, desired)) && targetState.getBlock() instanceof SlabBlock
                 && targetState.get(SlabBlock.TYPE) != SlabType.DOUBLE) {
@@ -413,19 +476,33 @@ public final class NativePlacementSolver {
             // Let the real context validate each same-position merge.
             for (Direction face : Direction.values()) addFace(result, target, eye, target, face, false, reach);
         }
-        if (allowSupports) {
+        if (allowSupports || wetLeaves) {
             for (Direction side : Direction.values()) {
                 if (side.getOpposite() != mountFace) addSupport(result, target, eye, side, reach);
             }
         }
+        if (wetLeaves && allowAir && targetState.isReplaceable()) {
+            for (Direction face : Direction.values()) addFace(result, target, eye, target, face, true, reach);
+        }
         return result;
     }
 
-    private static void addSupport(List<HitCandidate> hits, BlockPos target, Vec3d eye, Direction side, double reach) {
+    static boolean hasClickableSupport(BlockPos target) {
+        for (Direction side : Direction.values()) {
+            if (isSupport(target.offset(side))) return true;
+        }
+        return false;
+    }
+
+    private static boolean isSupport(BlockPos support) {
         var world = MinecraftClient.getInstance().world;
-        BlockPos support = target.offset(side);
         BlockState state = world.getBlockState(support);
-        if (!state.isReplaceable() && canClick(state) && !state.getOutlineShape(world, support).isEmpty()) {
+        return !state.isReplaceable() && canClick(state) && !state.getOutlineShape(world, support).isEmpty();
+    }
+
+    private static void addSupport(List<HitCandidate> hits, BlockPos target, Vec3d eye, Direction side, double reach) {
+        BlockPos support = target.offset(side);
+        if (isSupport(support)) {
             addFace(hits, target, eye, support, side.getOpposite(), false, reach);
         }
     }
@@ -618,5 +695,10 @@ public final class NativePlacementSolver {
     private record Rotation(float yaw, float pitch, int step) {}
 
     public record Solution(BlockHitResult hit, BlockState predicted, float yaw, float pitch,
-                           int yawStep, boolean airPlace, boolean anyRotation) {}
+                           int yawStep, boolean airPlace, boolean anyRotation, boolean aimedSupport) {
+        public Solution(BlockHitResult hit, BlockState predicted, float yaw, float pitch,
+                        int yawStep, boolean airPlace, boolean anyRotation) {
+            this(hit, predicted, yaw, pitch, yawStep, airPlace, anyRotation, false);
+        }
+    }
 }

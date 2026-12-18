@@ -23,6 +23,7 @@ import net.minecraft.block.enums.DoorHinge;
 import net.minecraft.block.enums.SlabType;
 import net.minecraft.client.MinecraftClient;
 import net.minecraft.client.input.Input;
+import net.minecraft.client.input.KeyboardInput;
 import net.minecraft.client.network.ClientPlayNetworkHandler;
 import net.minecraft.client.network.ClientPlayerEntity;
 import net.minecraft.client.world.ClientWorld;
@@ -106,6 +107,8 @@ public final class NativePlacementSolverChecks {
             checkNativeCameraIsolation(fixture);
             checkSprintTapProtection(fixture);
             checkAirborneAndJumpRotation(fixture);
+            checkWaterTurn(fixture);
+            checkSprintingLeaf(fixture);
             checkLegacyCameraAndPacketCache(fixture);
             System.out.println("Native solver checks passed: " + solutions
                     + " complete six-way solutions; " + familySolutions + " additional directional/attachment solutions; "
@@ -850,6 +853,104 @@ public final class NativePlacementSolverChecks {
     }
 
     private enum Motion { STILL, WALK, DIAGONAL, SPRINT }
+
+    private static void checkWaterTurn(Fixture fixture) throws Exception {
+        fixture.configure(Blocks.OAK_LEAVES, -90, 0, Motion.WALK);
+        var player = fixture.player;
+        Input original = player.input;
+        var keyboard = new KeyboardInput(null);
+        keyboard.playerInput = original.playerInput;
+        keyboard.movementSideways = original.movementSideways;
+        keyboard.movementForward = original.movementForward;
+        player.input = keyboard;
+        try {
+            check(MovementHandler.canTurnForWater(player, 0), "Water turn refused an equivalent cardinal walk");
+            MovementHandler.planWaterTurn(player, 0, 40);
+            MovementHandler.applyWaterTurn(player);
+            check(player.getYaw() == 0 && player.getPitch() == 40 && keyboard.playerInput.left()
+                    && keyboard.getMovementInput().x == 1 && keyboard.getMovementInput().y == 0,
+                    "Water turn did not actually face the leaf and strafe along the original route");
+            MovementHandler.finishWaterTurn(player);
+            check(player.getYaw() == -90 && player.getPitch() == 0 && keyboard.playerInput == original.playerInput
+                    && keyboard.getMovementInput().equals(original.getMovementInput()), "Water turn failed to return controls");
+            player.sprinting = true;
+            check(!MovementHandler.canTurnForWater(player, 0), "Water turn would have stopped a forward sprint");
+            check(MovementHandler.canTurnForWater(player, -45), "Water turn refused an equivalent diagonal sprint");
+            MovementHandler.planWaterTurn(player, -45, 37);
+            MovementHandler.applyWaterTurn(player);
+            check(player.isSprinting() && keyboard.playerInput.forward() && keyboard.playerInput.left()
+                    && keyboard.movementSideways == 1.0F && keyboard.movementForward == 1.0F,
+                    "Real sprinting water turn did not use forward diagonal input");
+            MovementHandler.finishWaterTurn(player);
+            check(keyboard.playerInput == original.playerInput && keyboard.movementSideways == 0.0F
+                    && keyboard.movementForward == 1.0F, "Diagonal turn leaked rotated input into the next tick");
+            player.sprinting = false;
+            MovementHandler.planWaterTurn(player, 0, 40);
+            MovementHandler.applyWaterTurn(player);
+            keyboard.movementSideways = 0.5F;
+            MovementHandler.finishWaterTurn(player);
+            check(keyboard.movementSideways == 0.5F && keyboard.movementForward == 0.0F,
+                    "Turn cleanup overwrote movement modified after travel");
+            keyboard.movementSideways = original.movementSideways;
+            keyboard.movementForward = original.movementForward;
+            MovementHandler.planWaterTurn(player, 0, 40);
+            player.setPitch(5);
+            MovementHandler.applyWaterTurn(player);
+            MovementHandler.finishWaterTurn(player);
+            check(player.getYaw() == -90 && player.getPitch() == 5,
+                    "Water turn overrode a new mouse movement before the walking tick");
+        } finally {
+            MovementHandler.finishWaterTurn(player);
+            player.input = original;
+        }
+    }
+
+    private static void checkSprintingLeaf(Fixture fixture) throws Exception {
+        fixture.configure(Blocks.OAK_LEAVES, -90, 0, Motion.SPRINT);
+        var player = fixture.player;
+        Input input = player.input;
+        var keyboard = new KeyboardInput(null);
+        keyboard.playerInput = input.playerInput;
+        keyboard.movementSideways = input.movementSideways;
+        keyboard.movementForward = input.movementForward;
+        player.input = keyboard;
+        try {
+            // Sprint east alongside a one-block-deep trench. The lip hides the nearest floor hit.
+            BlockPos target = new BlockPos(3, 63, 2);
+            var wet = Blocks.OAK_LEAVES.getDefaultState().with(Properties.WATERLOGGED, true);
+            for (int x = 0; x <= 5; x++) {
+                fixture.world.blocks.put(new BlockPos(x, 63, 1), Blocks.STONE.getDefaultState());
+                fixture.world.blocks.put(new BlockPos(x, 62, 2), Blocks.STONE.getDefaultState());
+                fixture.world.blocks.put(new BlockPos(x, 63, 3), Blocks.STONE.getDefaultState());
+            }
+            set(Entity.class, player, "supportingBlockPos", java.util.Optional.empty());
+            fixture.moveTo(new Vec3d(0.3, 64, 0.5));
+            player.setVelocity(new Vec3d(0.15, 0, 0));
+            var stack = player.heldStack;
+            var plan = NativePlacementSolver.solveSprintingLeaf(target, wet, stack, 4.5);
+            check(plan != null && plan.aimedSupport() && plan.hit().getBlockPos().equals(target.south())
+                            && plan.hit().getSide() == Direction.NORTH && !plan.predicted().get(Properties.WATERLOGGED),
+                    "Sprinting leaf did not use the visible back wall for the dry placement");
+            fixture.moveTo(new Vec3d(0.58, 64, 0.5));
+            var moved = NativePlacementSolver.revalidate(target, wet, stack, plan, 4.5);
+            check(moved != null && moved.hit().getPos().x > plan.hit().getPos().x,
+                    "Leaf placement reused the pre-movement hit point");
+            fixture.world.blocks.put(new BlockPos(2, 64, 1), Blocks.STONE.getDefaultState());
+            check(NativePlacementSolver.revalidate(target, wet, stack, plan, 4.5) == null,
+                    "Leaf placement ignored a new obstruction");
+            fixture.world.blocks.remove(new BlockPos(2, 64, 1));
+            fixture.moveTo(new Vec3d(1.6, 64, 0.5));
+            check(NativePlacementSolver.revalidate(target, wet, stack, plan, 4.5) == null,
+                    "A ray into the next cell fell back to an unrelated support");
+            fixture.world.blocks.clear();
+            fixture.world.blocks.put(target.down(), Blocks.HOPPER.getDefaultState());
+            check(!NativePlacementSolver.hasClickableSupport(target),
+                    "An interactive neighbor suppressed unsupported placement");
+        } finally {
+            player.input = input;
+            player.setVelocity(Vec3d.ZERO);
+        }
+    }
 
     private static void checkAirborneAndJumpRotation(Fixture fixture) throws Exception {
         BlockPos target = new BlockPos(2, 65, 0);

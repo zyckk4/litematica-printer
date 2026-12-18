@@ -6,6 +6,8 @@ import me.aleksilassila.litematica.printer.v1_21_4.mixin.MixinAccessorKeyBinding
 import net.minecraft.client.MinecraftClient;
 import net.minecraft.client.gui.screen.ingame.CraftingScreen;
 import net.minecraft.client.gui.screen.ingame.CreativeInventoryScreen;
+import net.minecraft.client.input.Input;
+import net.minecraft.client.input.KeyboardInput;
 import net.minecraft.client.network.ClientPlayerEntity;
 import net.minecraft.client.option.KeyBinding;
 import net.minecraft.client.util.InputUtil;
@@ -26,6 +28,7 @@ public class MovementHandler {
     private static boolean movementSent;
     private static float sentYaw;
     private static float sentPitch;
+    private static WaterTurn waterTurn;
     private boolean ownsLegacyKeys;
 
     private static MinecraftClient mc() {
@@ -65,7 +68,85 @@ public class MovementHandler {
 
     /** Called once at the beginning of the printer tick. */
     public static void beginPrinterTick() {
+        if (waterTurn != null) finishWaterTurn(waterTurn.player);
         clearRotation();
+    }
+
+    /** A real one-tick turn. Normal travel, movement packets and item use all see the same player and input. */
+    private static final class WaterTurn {
+        final ClientPlayerEntity player;
+        final float originalYaw, originalPitch, yaw, pitch;
+        Input input;
+        PlayerInput originalKeys, turnedKeys;
+        Vec2f originalVector, turnedVector;
+
+        WaterTurn(ClientPlayerEntity player, float yaw, float pitch) {
+            this.player = player;
+            originalYaw = player.getYaw();
+            originalPitch = player.getPitch();
+            this.yaw = yaw;
+            this.pitch = pitch;
+        }
+    }
+
+    public static boolean canTurnForWater(ClientPlayerEntity player, float yaw) {
+        if (!(player.input instanceof KeyboardInput) || hasRotation()) return false;
+        if (!supportsRotation(player)) {
+            // A player standing in shallow water or hovering in creative has no input to redirect.
+            boolean still = player.isOnGround() ? player.getVelocity().horizontalLengthSquared() <= 1.0E-10
+                    : player.getAbilities().flying && player.getVelocity().lengthSquared() <= 1.0E-10;
+            if (!still || player.hasVehicle() || !player.isAlive() || player.isSleeping()
+                    || player.isGliding() || player.isSwimming() || player.input.playerInput.jump()
+                    || player.input.playerInput.sneak() || player.input.getMovementInput().lengthSquared() != 0) return false;
+        }
+        MovementPlan plan = movementPlan(player, player.input.playerInput, yaw, false);
+        return plan != null && !(plan.stopSprinting() && (player.isSprinting() || player.input.playerInput.sprint()));
+    }
+
+    public static void planWaterTurn(ClientPlayerEntity player, float yaw, float pitch) {
+        waterTurn = new WaterTurn(player, yaw, pitch);
+    }
+
+    public static void applyWaterTurn(ClientPlayerEntity player) {
+        WaterTurn turn = waterTurn;
+        if (turn == null || turn.player != player || turn.originalYaw != player.getYaw()
+                || turn.originalPitch != player.getPitch() || !canTurnForWater(player, turn.yaw)) return;
+        PlayerInput keys = player.input.playerInput;
+        MovementPlan plan = movementPlan(player, keys, turn.yaw, true);
+        if (plan == null) return;
+        turn.input = player.input;
+        turn.originalKeys = keys;
+        turn.originalVector = turn.input.getMovementInput();
+        if (plan.steps() != 0) {
+            turn.turnedKeys = rotateInput(keys, plan.steps());
+            int sideways = (turn.turnedKeys.left() ? 1 : 0) - (turn.turnedKeys.right() ? 1 : 0);
+            int forward = (turn.turnedKeys.forward() ? 1 : 0) - (turn.turnedKeys.backward() ? 1 : 0);
+            // At tickNewAi 1.21.4 has applied slowdown to each axis, but has
+            // not normalized diagonal movement. Keep the sampled axis scale.
+            float scale = Math.max(Math.abs(turn.originalVector.x), Math.abs(turn.originalVector.y));
+            turn.turnedVector = new Vec2f(sideways * scale, forward * scale);
+            turn.input.playerInput = turn.turnedKeys;
+            turn.input.movementSideways = turn.turnedVector.x;
+            turn.input.movementForward = turn.turnedVector.y;
+        }
+        player.setYaw(turn.yaw);
+        player.setPitch(turn.pitch);
+    }
+
+    public static void finishWaterTurn(ClientPlayerEntity player) {
+        WaterTurn turn = waterTurn;
+        if (turn == null || turn.player != player) return;
+        waterTurn = null;
+        if (turn.input == null) return;
+        if (turn.input.playerInput == turn.turnedKeys) turn.input.playerInput = turn.originalKeys;
+        // getMovementInput() creates a new Vec2f on every 1.21.4 call.
+        if (turn.turnedVector != null && turn.input.movementSideways == turn.turnedVector.x
+                && turn.input.movementForward == turn.turnedVector.y) {
+            turn.input.movementSideways = turn.originalVector.x;
+            turn.input.movementForward = turn.originalVector.y;
+        }
+        if (player.getYaw() == turn.yaw) player.setYaw(turn.originalYaw);
+        if (player.getPitch() == turn.pitch) player.setPitch(turn.originalPitch);
     }
 
     public static void clearRotation() {

@@ -15,11 +15,18 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
 @Mixin(ClientPlayerEntity.class)
 public class MixinClientPlayerEntity {
+    @Inject(method = "tick", at = @At("RETURN"))
+    private void printer$finishWaterTurn(CallbackInfo ci) {
+        MovementHandler.finishWaterTurn((ClientPlayerEntity) (Object) this);
+    }
+
     // 1.21.4 samples/adjusts keys and decides sprinting in tickMovement,
     // then LivingEntity invokes tickNewAi before its jump/travel physics.
     @Inject(method = "tickNewAi", at = @At("HEAD"))
     private void printer$validateMovementInput(CallbackInfo ci) {
-        MovementHandler.validateMovementInput((ClientPlayerEntity) (Object) this);
+        ClientPlayerEntity player = (ClientPlayerEntity) (Object) this;
+        MovementHandler.validateMovementInput(player);
+        MovementHandler.applyWaterTurn(player);
     }
 
     @ModifyExpressionValue(method = "tick", at = @At(value = "FIELD",

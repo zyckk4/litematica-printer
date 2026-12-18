@@ -37,10 +37,11 @@ final class MovingPrinterAction extends Action {
             return Printer.inventoryManager.hasMaterial(stack) ? stack : null;
         }
         if (tuningProperty(state.targetState) != null && CycleStateGuide.needsInteraction(state.currentState, state.targetState)) {
-            return new CycleStateGuide(state).canExecute(player) ? ItemStack.EMPTY : null;
+            CycleStateGuide guide = new CycleStateGuide(state);
+            return guide.canExecute(player) ? guide.requiredMaterial(player) : null;
         }
-        WaterLogGuide water = new WaterLogGuide(state);
-        return water.canExecute(player) ? water.requiredMaterial(player) : null;
+        WaterLogGuide water = WaterLogGuide.whileMoving(state);
+        return water.movingMaterial(player);
     }
 
     @Nullable
@@ -52,8 +53,7 @@ final class MovingPrinterAction extends Action {
             if (!new CycleStateGuide(state).canExecute(player)) return null;
             return new MovingPrinterAction(state, (client, currentPlayer) -> CycleStateGuide.tune(client, currentPlayer, state));
         }
-        WaterLogGuide water = new WaterLogGuide(state);
-        if (!water.canExecute(player)) return null;
+        WaterLogGuide water = WaterLogGuide.whileMoving(state);
         List<Action> actions = water.execute(player);
         return actions.isEmpty() ? null : new MovingPrinterAction(state, actions.getFirst()::send);
     }
