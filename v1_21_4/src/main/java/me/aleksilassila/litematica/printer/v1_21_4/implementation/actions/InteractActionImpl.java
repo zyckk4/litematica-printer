@@ -16,6 +16,8 @@ import net.minecraft.util.PlayerInput;
 import net.minecraft.util.hit.BlockHitResult;
 import net.minecraft.util.math.BlockPos;
 
+import java.util.function.Supplier;
+
 public class InteractActionImpl extends InteractAction {
     private final boolean changesClickedBlock;
 
@@ -34,17 +36,30 @@ public class InteractActionImpl extends InteractAction {
     }
     @Override
     protected ActionResult interact(MinecraftClient client, ClientPlayerEntity player, Hand hand, BlockHitResult hitResult) {
+        if (!changesClickedBlock && !context.canSendPlacement(player, hand, hitResult)) return ActionResult.FAIL;
+        return withPlacementSneak(client, player, context.shouldSneak, () -> {
+            ActionResult result = client.interactionManager.interactBlock(player, hand, hitResult);
+            if (!result.isAccepted()) {
+                if (PrinterConfig.PRINTER_DEBUG_LOG.getBooleanValue()) System.out.println("Failed to interact with block got " + result);
+            }
+            player.swingHand(hand);
+            return result;
+        });
+    }
+
+    /** Acquire one placement and keep 1.21.4's client and server sneak state in sync around the use. */
+    public static ActionResult withPlacementSneak(MinecraftClient client, ClientPlayerEntity player,
+                                                  boolean shouldSneak, Supplier<ActionResult> interaction) {
         if (client.interactionManager == null || player.input == null || player.networkHandler == null) {
             return ActionResult.FAIL;
         }
         PlayerInput original = player.input.playerInput;
-        boolean temporarySneak = context.shouldSneak && !original.sneak();
+        boolean temporarySneak = shouldSneak && !original.sneak();
         // A newly pressed user key is sampled later in tickMovement. Let that
         // tick establish the user's sneak state rather than releasing it here.
         if (temporarySneak && client.options != null && client.options.sneakKey.isPressed()) {
             return ActionResult.FAIL;
         }
-        if (!changesClickedBlock && !context.canSendPlacement(player, hand, hitResult)) return ActionResult.FAIL;
         if (!Printer.tryAcquirePlacementPacket()) return ActionResult.FAIL;
         ClientWorld world = client.world;
         ClientPlayNetworkHandler connection = player.networkHandler;
@@ -61,12 +76,7 @@ public class InteractActionImpl extends InteractAction {
                 player.input.playerInput = new PlayerInput(original.forward(), original.backward(),
                         original.left(), original.right(), original.jump(), true, original.sprint());
             }
-            ActionResult result = client.interactionManager.interactBlock(player, hand, hitResult);
-            if (!result.isAccepted()) {
-                if (PrinterConfig.PRINTER_DEBUG_LOG.getBooleanValue()) System.out.println("Failed to interact with block got " + result);
-            }
-            player.swingHand(hand);
-            return result;
+            return interaction.get();
         } catch (RuntimeException | Error failure) {
             interactionFailure = failure;
             throw failure;
